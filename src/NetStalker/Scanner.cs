@@ -74,8 +74,7 @@ public static class Scanner
 
 	private static LibPcapLiveDevice ResolveCaptureDevice(string interfaceFriendlyName)
 	{
-		CaptureDeviceList instance = CaptureDeviceList.Instance;
-		instance.Refresh();
+		CaptureDeviceList instance = CaptureDeviceList.New();
 
 		LibPcapLiveDevice matched = null;
 		foreach (ILiveDevice item in instance)
@@ -99,7 +98,12 @@ public static class Scanner
 			}
 		}
 
-		return matched ?? instance.OfType<LibPcapLiveDevice>().FirstOrDefault();
+		if (matched == null && !string.IsNullOrEmpty(AppConfiguration.AdapterName))
+		{
+			matched = instance.OfType<LibPcapLiveDevice>().FirstOrDefault((LibPcapLiveDevice d) => string.Equals(d.Name, AppConfiguration.AdapterName, StringComparison.OrdinalIgnoreCase));
+		}
+
+		return matched;
 	}
 
 	private static void DetachAndCloseCaptureDevice()
@@ -388,33 +392,61 @@ public static class Scanner
 		}
 
 		capturedevice = libPcapLiveDevice;
-		if (!capturedevice.Opened)
+		try
 		{
-			DeviceConfiguration config = new DeviceConfiguration
+			if (!capturedevice.Opened)
 			{
-				Mode = DeviceModes.Promiscuous,
-				ReadTimeout = 50,
-				Immediate = true
-			};
-			config.ConfigurationFailed += (_, _) => { };
-			capturedevice.Open(config);
-		}
-		capturedevice.Filter = "arp";
-		myipaddress = AppConfiguration.LocalIp;
-
-		// Start real-time ARP capture before probing so no fast responses are missed.
-		BackgroundScanDisabled = false;
-		ActivePacketHandler = (_, e) =>
-		{
-			if (!BackgroundScanDisabled)
-			{
-				ProcessPacket(e, view);
+				DeviceConfiguration config = new DeviceConfiguration
+				{
+					Mode = DeviceModes.Promiscuous,
+					ReadTimeout = 50,
+					Immediate = true
+				};
+				config.ConfigurationFailed += (_, _) => { };
+				capturedevice.Open(config);
 			}
-		};
-		capturedevice.OnPacketArrival += ActivePacketHandler;
-		if (!capturedevice.Started)
+			capturedevice.Filter = "arp";
+			myipaddress = AppConfiguration.LocalIp;
+
+			if (string.IsNullOrEmpty(Settings.Default.GatewayMac) && !AppConfiguration.GatewayIp.Equals(IPAddress.None))
+			{
+				PhysicalAddress resolvedGw = Tools.ResolveGatewayMacWithRetry(AppConfiguration.GatewayIp, 3, 120);
+				if (resolvedGw != null)
+				{
+					Settings.Default.GatewayMac = resolvedGw.ToString();
+					Settings.Default.Save();
+				}
+			}
+
+			// Start real-time ARP capture before probing so no fast responses are missed.
+			BackgroundScanDisabled = false;
+			ActivePacketHandler = (_, e) =>
+			{
+				if (!BackgroundScanDisabled)
+				{
+					ProcessPacket(e, view);
+				}
+			};
+			capturedevice.OnPacketArrival -= ActivePacketHandler;
+			capturedevice.OnPacketArrival += ActivePacketHandler;
+			if (!capturedevice.Started)
+			{
+				capturedevice.StartCapture();
+			}
+		}
+		catch
 		{
-			capturedevice.StartCapture();
+			DetachAndCloseCaptureDevice();
+			Main.OperationIsInProgress = false;
+			SafeUiUpdate(view, () =>
+			{
+				view.DeviceCountIndicator.Text = "Waiting for adapter...";
+				view.PictureBox.Image = Resources.color_error;
+				view.ScanToggle.Enabled = true;
+				view.SnifferToggle.Enabled = true;
+				view.LimiterToggle.Enabled = true;
+			});
+			return;
 		}
 
 		// Seed local machine & Windows dynamic ARP table immediately (0-5ms).
@@ -513,6 +545,7 @@ public static class Scanner
 			view.ScanToggle.Enabled = true;
 			view.SnifferToggle.Enabled = true;
 			view.LimiterToggle.Enabled = true;
+			view.MainForm?.ReapplyActivePolicies();
 		});
 
 		StartDescoveryTimer(delayFirstRun: true);
@@ -787,6 +820,42 @@ public static class Scanner
 			{
 			}
 		});
+	}
+
+	public static void PauseForNetworkDrop(IView view = null)
+	{
+		BackgroundScanDisabled = true;
+		Main.OperationIsInProgress = false;
+		try
+		{
+			ScanCts?.Cancel();
+			ScanCts?.Dispose();
+			ScanCts = null;
+		}
+		catch
+		{
+		}
+		StopDiscoveryTimer();
+		DetachAndCloseCaptureDevice();
+		if (ScannerTask != null)
+		{
+			try
+			{
+				if (!ScannerTask.IsCompleted)
+				{
+					ScannerTask.Wait(400);
+				}
+				ScannerTask.Dispose();
+			}
+			catch
+			{
+			}
+			ScannerTask = null;
+		}
+		if (view != null && LoadingBarCalled)
+		{
+			StopTheLoadingBar(view);
+		}
 	}
 
 	public static void CloseAllCaptures(IView view = null)

@@ -7,8 +7,36 @@ using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
+using System.Threading;
+using SharpPcap;
+using SharpPcap.LibPcap;
 
 namespace NetStalker.MainLogic;
+
+public class ActiveAdapterSnapshot
+{
+	public bool IsConnected { get; set; }
+
+	public string AdapterId { get; set; }
+
+	public string FriendlyName { get; set; }
+
+	public string AdapterName { get; set; }
+
+	public IPAddress LocalIp { get; set; }
+
+	public PhysicalAddress LocalMac { get; set; }
+
+	public IPAddress GatewayIp { get; set; }
+
+	public PhysicalAddress GatewayMac { get; set; }
+
+	public string SubnetMask { get; set; }
+
+	public int NetSize { get; set; }
+
+	public string BroadcastAddress { get; set; }
+}
 
 public static class Tools
 {
@@ -85,6 +113,111 @@ public static class Tools
 		{
 		}
 		return null;
+	}
+
+	public static PhysicalAddress ResolveGatewayMacWithRetry(IPAddress gatewayIp, int maxAttempts = 5, int delayMs = 200)
+	{
+		if (gatewayIp == null || gatewayIp.Equals(IPAddress.None))
+		{
+			return null;
+		}
+		for (int i = 0; i < maxAttempts; i++)
+		{
+			PhysicalAddress mac = ResolveMacViaArp(gatewayIp);
+			if (mac != null && !mac.Equals(PhysicalAddress.None))
+			{
+				return mac;
+			}
+			if (i + 1 < maxAttempts)
+			{
+				Thread.Sleep(delayMs);
+			}
+		}
+		return null;
+	}
+
+	public static ActiveAdapterSnapshot TryGetAdapterSnapshot(string preferredFriendlyName, string preferredAdapterId, bool resolveGatewayMac = false, bool includePcapName = false)
+	{
+		try
+		{
+			NetworkInterface[] nics = NetworkInterface.GetAllNetworkInterfaces();
+			NetworkInterface target = null;
+
+			if (!string.IsNullOrEmpty(preferredAdapterId))
+			{
+				target = nics.FirstOrDefault((NetworkInterface n) => string.Equals(n.Id, preferredAdapterId, StringComparison.OrdinalIgnoreCase));
+			}
+			if (target == null && !string.IsNullOrEmpty(preferredFriendlyName))
+			{
+				target = nics.FirstOrDefault((NetworkInterface n) => string.Equals(n.Name, preferredFriendlyName, StringComparison.OrdinalIgnoreCase));
+			}
+			if (target == null || target.OperationalStatus != OperationalStatus.Up || target.NetworkInterfaceType == NetworkInterfaceType.Loopback)
+			{
+				return new ActiveAdapterSnapshot { IsConnected = false, FriendlyName = preferredFriendlyName, AdapterId = preferredAdapterId };
+			}
+
+			IPInterfaceProperties ipProps = target.GetIPProperties();
+			UnicastIPAddressInformation v4Unicast = ipProps?.UnicastAddresses?.FirstOrDefault((UnicastIPAddressInformation u) => u.Address != null && u.Address.AddressFamily == AddressFamily.InterNetwork && !IPAddress.IsLoopback(u.Address));
+			GatewayIPAddressInformation v4Gateway = ipProps?.GatewayAddresses?.FirstOrDefault((GatewayIPAddressInformation g) => g.Address != null && g.Address.AddressFamily == AddressFamily.InterNetwork && !g.Address.Equals(IPAddress.Any));
+
+			if (v4Unicast?.Address == null || v4Gateway?.Address == null)
+			{
+				return new ActiveAdapterSnapshot { IsConnected = false, FriendlyName = target.Name, AdapterId = target.Id };
+			}
+
+			string subnetMask = v4Unicast.IPv4Mask?.ToString();
+			if (string.IsNullOrEmpty(subnetMask) || subnetMask == "0.0.0.0")
+			{
+				subnetMask = "255.255.255.0";
+			}
+			int netSize = Math.Max(1, subnetMask.Count((char c) => c == '0'));
+			string broadcast = GetBroadcastAddress(v4Unicast.Address, subnetMask).ToString();
+
+			string pcapAdapterName = null;
+			if (includePcapName)
+			{
+				try
+				{
+					CaptureDeviceList freshList = CaptureDeviceList.New();
+					foreach (ILiveDevice dev in freshList)
+					{
+						if (dev is LibPcapLiveDevice lp)
+						{
+							if (string.Equals(lp.Interface?.FriendlyName, target.Name, StringComparison.OrdinalIgnoreCase) ||
+								(lp.Interface?.Addresses != null && lp.Interface.Addresses.Any((PcapAddress a) => a.Addr?.ipAddress?.Equals(v4Unicast.Address) == true)))
+							{
+								pcapAdapterName = lp.Name;
+								break;
+							}
+						}
+					}
+				}
+				catch
+				{
+				}
+			}
+
+			PhysicalAddress gwMac = resolveGatewayMac ? ResolveGatewayMacWithRetry(v4Gateway.Address) : null;
+
+			return new ActiveAdapterSnapshot
+			{
+				IsConnected = true,
+				AdapterId = target.Id,
+				FriendlyName = target.Name,
+				AdapterName = pcapAdapterName,
+				LocalIp = v4Unicast.Address,
+				LocalMac = target.GetPhysicalAddress(),
+				GatewayIp = v4Gateway.Address,
+				GatewayMac = gwMac,
+				SubnetMask = subnetMask,
+				NetSize = netSize,
+				BroadcastAddress = broadcast
+			};
+		}
+		catch
+		{
+			return new ActiveAdapterSnapshot { IsConnected = false, FriendlyName = preferredFriendlyName, AdapterId = preferredAdapterId };
+		}
 	}
 
 	public static PhysicalAddress GetLocalMac(string FriendlyName)

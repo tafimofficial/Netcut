@@ -104,6 +104,8 @@ public class Main : Form, IView
 
 	private Button SnifferButton;
 
+	private Button WebFilterButton;
+
 	private Button LimiterButton;
 
 	private ImageList ButtonIcons;
@@ -132,6 +134,8 @@ public class Main : Form, IView
 
 	private Label AdapterInfoBadge;
 
+	private Button BgGuardButton;
+
 	private Panel HeaderBottomLine;
 
 	private Panel ListWrapperPanel;
@@ -143,6 +147,8 @@ public class Main : Form, IView
 	public static bool BlockAll { get; set; }
 
 	public static bool RedirectAll { get; set; }
+
+	public bool HasGlobalRuleActive => BlockAll || RedirectAll;
 
 	public FastObjectListView DeviceListView => DeviceList;
 
@@ -378,6 +384,10 @@ public class Main : Form, IView
 
 	private void ResetPacketCount()
 	{
+		if (Devices == null)
+		{
+			return;
+		}
 		foreach (KeyValuePair<IPAddress, Device> device in Devices)
 		{
 			device.Value.PacketsSentSinceLastReset = 0;
@@ -494,6 +504,7 @@ public class Main : Form, IView
 			AdapterInfoBadge.ForeColor = FluentTheme.StatusSky;
 			AdapterInfoBadge.Font = FluentTheme.BoldFont;
 			FluentTheme.ApplyRoundedCorners(AdapterInfoBadge, 10);
+			UpdateBgGuardButtonVisual();
 			HeaderBottomLine.BackColor = FluentTheme.Divider;
 		}
 
@@ -520,6 +531,7 @@ public class Main : Form, IView
 		LimiterButton.Text = "LIMITER";
 		FluentTheme.StyleButton(SnifferButton, isPrimary: false, iconKind: "sniffer");
 		SnifferButton.Text = "SNIFFER";
+		UpdateWebFilterButtonVisual();
 		FluentTheme.StyleButton(OptionsButton, isPrimary: false, iconKind: "options");
 		OptionsButton.Text = "OPTIONS";
 		FluentTheme.StyleButton(FormHelpButton, isPrimary: false, iconKind: "help");
@@ -571,33 +583,51 @@ public class Main : Form, IView
 		ApplyModernTheme();
 	}
 
-	public async Task OnItemAdded(Device device)
+	public Task OnItemAdded(Device device)
 	{
-		if (!DeviceList.Objects.Cast<Device>().Any((Device d) => d.MAC.Equals(device.MAC)))
+		if (OperationIsInProgress || device == null || device.IsGateway || device.IsLocalDevice)
 		{
-			return;
+			return Task.CompletedTask;
+		}
+		if (!DeviceList.Objects.Cast<Device>().Any((Device d) => d.MAC != null && d.MAC.Equals(device.MAC)))
+		{
+			return Task.CompletedTask;
 		}
 		if (BlockAll)
 		{
-			if (!device.IsGateway && !device.IsLocalDevice && !device.Blocked)
+			if (!device.Blocked && !device.Redirected)
 			{
-				bool flag = await SubItemCheckingHandler(CheckState.Unchecked, CheckState.Checked, 6, device);
-				DeviceList.CheckSubItem(device, olvColumn6);
-				if (flag && WindowState == FormWindowState.Minimized && Settings.Default.SuppressNotifications == 2)
+				ApplyDeviceBlock(device, syncCheckbox: true);
+				if (WindowState == FormWindowState.Minimized && Settings.Default.SuppressNotifications == 2)
 				{
 					ToastAPI.ShowPrompt($"{Resources.NewTargetNotificationPrompt}\nIP:{device.IP}\nMAC:{device.MAC}\nDevice has been automatically blocked.", NotificationPurpose.Message, device.IP.ToString(), device.MAC.ToString());
 				}
 			}
 		}
-		else if (RedirectAll && !device.IsGateway && !device.IsLocalDevice && !device.Redirected)
+		else if (RedirectAll)
 		{
-			bool flag2 = await SubItemCheckingHandler(CheckState.Unchecked, CheckState.Checked, 5, device);
-			DeviceList.CheckSubItem(device, olvColumn5);
-			if (flag2 && WindowState == FormWindowState.Minimized && Settings.Default.SuppressNotifications == 2)
+			if (!device.Redirected)
 			{
-				ToastAPI.ShowPrompt($"{Resources.NewTargetNotificationPrompt}\nIP:{device.IP}\nMAC:{device.MAC}\nDevice has been automatically redirected.", NotificationPurpose.Message, device.IP.ToString(), device.MAC.ToString());
+				NetworkResilience.TryGetPolicy(device.MAC, out SavedDevicePolicy savedPol);
+				ApplyDeviceRedirect(device, savedPol, syncCheckbox: true);
+				if (WindowState == FormWindowState.Minimized && Settings.Default.SuppressNotifications == 2)
+				{
+					ToastAPI.ShowPrompt($"{Resources.NewTargetNotificationPrompt}\nIP:{device.IP}\nMAC:{device.MAC}\nDevice has been automatically redirected.", NotificationPurpose.Message, device.IP.ToString(), device.MAC.ToString());
+				}
 			}
 		}
+		else if (NetworkResilience.TryGetPolicy(device.MAC, out SavedDevicePolicy savedPol))
+		{
+			if (savedPol.Redirected || savedPol.Limited)
+			{
+				ApplyDeviceRedirect(device, savedPol, syncCheckbox: true);
+			}
+			else if (savedPol.Blocked)
+			{
+				ApplyDeviceBlock(device, syncCheckbox: true);
+			}
+		}
+		return Task.CompletedTask;
 	}
 
 	private void Main_Shown(object sender, EventArgs e)
@@ -607,10 +637,16 @@ public class Main : Form, IView
 		nicSelection.Dispose();
 		UpdateHeaderAdapterInfo();
 		AdjustColumnWidths();
+		if (!IsDisposed && !string.IsNullOrEmpty(Settings.Default.FriendlyName))
+		{
+			NetworkResilience.StartMonitoring(this, Settings.Default.FriendlyName);
+		}
 	}
 
 	private void Main_Load(object sender, EventArgs e)
 	{
+		WebFilterManager.Load();
+		PowerKeepAwakeManager.LoadAndInitialize();
 		if (AppConfiguration.DarkMode)
 		{
 			ToggleDarkMode();
@@ -682,25 +718,274 @@ public class Main : Form, IView
 		}
 	}
 
+	private void BeginBackgroundScan(bool autoTriggered)
+	{
+		if (OperationIsInProgress)
+		{
+			return;
+		}
+		NetworkResilience.NotifyScanStarted();
+		ScanButton.Enabled = false;
+		SnifferButton.Enabled = false;
+		LimiterButton.Enabled = false;
+		OperationIsInProgress = true;
+		ResizeDone = false;
+		DeviceCountIndicator.Text = autoTriggered ? "Reconnecting..." : "Scanning...";
+		CurrentOperationStatusIndicator.Text = autoTriggered ? "RECONNECTING" : "SCANNING";
+		CurrentOperationStatusIndicator.ForeColor = FluentTheme.StatusSky;
+		DeviceList.EmptyListMsg = autoTriggered
+			? "Wi-Fi reconnected — automatically rediscovering devices..."
+			: "Scanning local network for devices...";
+		OpIndicator.Image = Resources.color_error;
+		AliveTimer.Enabled = true;
+		Task.Run(() =>
+		{
+			Controller.RefreshClients(this);
+		});
+	}
+
+	public void InvokeOnUiSafe(Action action)
+	{
+		if (action == null || IsDisposed || Disposing || !IsHandleCreated)
+		{
+			return;
+		}
+		try
+		{
+			if (InvokeRequired)
+			{
+				BeginInvoke(action);
+			}
+			else
+			{
+				action();
+			}
+		}
+		catch
+		{
+		}
+	}
+
+	public void EnterNetworkWaitState()
+	{
+		if (IsDisposed || Disposing)
+		{
+			return;
+		}
+		AliveTimer?.Stop();
+		ValuesTimer?.Stop();
+		PacketCountTimer?.Stop();
+		OperationIsInProgress = false;
+		ScanButton.Enabled = true;
+		SnifferButton.Enabled = true;
+		LimiterButton.Enabled = true;
+		CurrentOperationStatusLabel.Text = "WAITING WIFI";
+		CurrentOperationStatusLabel.ForeColor = FluentTheme.StatusWarning;
+		DeviceCountLabel.Text = "Wi-Fi disconnected — auto-resume standby";
+		OpIndicator.Image = Resources.color_error;
+	}
+
+	public void ResumeAfterNetworkReconnect(bool autoRescan, bool clearDeviceList)
+	{
+		if (IsDisposed || Disposing)
+		{
+			return;
+		}
+		UpdateHeaderAdapterInfo();
+		if (clearDeviceList)
+		{
+			Devices?.Clear();
+			lock (Scanner.ClientLock)
+			{
+				Scanner.ClientList?.Clear();
+			}
+			DeviceList.ClearObjects();
+		}
+		AliveTimer.Enabled = true;
+		if (autoRescan)
+		{
+			BeginBackgroundScan(autoTriggered: true);
+			return;
+		}
+		CurrentOperationStatusLabel.Text = "READY";
+		CurrentOperationStatusLabel.ForeColor = FluentTheme.StatusOnline;
+		DeviceCountLabel.Text = (Devices?.Count ?? 0) + " device(s) found";
+		OpIndicator.Image = Resources.color_ok;
+	}
+
+	public void OnSessionUnlockedRefresh()
+	{
+		if (IsDisposed || Disposing)
+		{
+			return;
+		}
+		UpdateHeaderAdapterInfo();
+		UpdateBgGuardButtonVisual();
+		UpdateWebFilterButtonVisual();
+		AdjustColumnWidths();
+	}
+
+	private static void StartBlockerRedirectorSafe()
+	{
+		if (Blocker_Redirector.BRMainSwitch)
+		{
+			return;
+		}
+		if (Blocker_Redirector.BRTask != null && Blocker_Redirector.BRTask.Status == TaskStatus.Running)
+		{
+			try
+			{
+				Blocker_Redirector.BRTask.Wait(800);
+			}
+			catch
+			{
+			}
+		}
+		Blocker_Redirector.BRMainSwitch = true;
+		Blocker_Redirector.BlockAndRedirect();
+	}
+
+	private void ApplyDeviceBlock(Device device, bool syncCheckbox)
+	{
+		if (device == null || device.IsGateway || device.IsLocalDevice)
+		{
+			return;
+		}
+		if (Devices != null)
+		{
+			KeyValuePair<IPAddress, Device> match = Devices.FirstOrDefault((KeyValuePair<IPAddress, Device> d) => d.Value?.MAC != null && d.Value.MAC.Equals(device.MAC));
+			if (match.Value != null)
+			{
+				match.Value.Blocked = true;
+				match.Value.Redirected = false;
+			}
+		}
+		device.Blocked = true;
+		device.Redirected = false;
+		device.DeviceStatus = "Offline";
+		NetworkResilience.RememberPolicy(device);
+		DeviceList.UpdateObject(device);
+		if (syncCheckbox)
+		{
+			DeviceList.CheckSubItem(device, olvColumn6);
+		}
+		OpIndicator.Image = Resources.icons8_ok_red;
+		StartBlockerRedirectorSafe();
+	}
+
+	private void ApplyDeviceRedirect(Device device, SavedDevicePolicy savedLimits, bool syncCheckbox)
+	{
+		if (device == null || device.IsGateway || device.IsLocalDevice)
+		{
+			return;
+		}
+		if (savedLimits != null && savedLimits.Limited)
+		{
+			device.Limited = true;
+			device.DownloadCap = savedLimits.DownloadCap;
+			device.UploadCap = savedLimits.UploadCap;
+			string downText = (device.DownloadCap > 0) ? (device.DownloadCap / 1024 + " KB/s") : "Unlimited";
+			string upText = (device.UploadCap > 0) ? (device.UploadCap / 1024 + " KB/s") : "Unlimited";
+			device.DownloadSpeed = "[Cap: " + downText + "]";
+			device.UploadSpeed = "[Cap: " + upText + "]";
+		}
+		else
+		{
+			device.DownloadCap = 0;
+			device.UploadCap = 0;
+		}
+		EnableRedirection(device);
+		if (syncCheckbox)
+		{
+			DeviceList.CheckSubItem(device, olvColumn5);
+		}
+	}
+
+	public void ReapplyActivePolicies()
+	{
+		if (IsDisposed || Disposing || OperationIsInProgress || NetworkResilience.IsNetworkDown || Devices == null)
+		{
+			return;
+		}
+		List<Device> snapshot = DeviceList.Objects.Cast<Device>().ToList();
+		foreach (Device device in snapshot)
+		{
+			if (device == null || device.IsGateway || device.IsLocalDevice)
+			{
+				continue;
+			}
+			if (BlockAll)
+			{
+				if (!device.Blocked && !device.Redirected)
+				{
+					ApplyDeviceBlock(device, syncCheckbox: true);
+				}
+			}
+			else if (RedirectAll)
+			{
+				if (!device.Redirected)
+				{
+					NetworkResilience.TryGetPolicy(device.MAC, out SavedDevicePolicy savedLimits);
+					ApplyDeviceRedirect(device, savedLimits, syncCheckbox: true);
+				}
+			}
+			else if (NetworkResilience.TryGetPolicy(device.MAC, out SavedDevicePolicy savedPol))
+			{
+				if ((savedPol.Redirected || savedPol.Limited) && !device.Redirected)
+				{
+					ApplyDeviceRedirect(device, savedPol, syncCheckbox: true);
+				}
+				else if (savedPol.Blocked && !device.Blocked && !device.Redirected)
+				{
+					ApplyDeviceBlock(device, syncCheckbox: true);
+				}
+			}
+		}
+	}
+
+	private void UpdateBgGuardButtonVisual()
+	{
+		if (BgGuardButton == null)
+		{
+			return;
+		}
+		bool lidActive = PowerKeepAwakeManager.KeepAwakeOnLidClose;
+		BgGuardButton.FlatStyle = FlatStyle.Flat;
+		BgGuardButton.UseVisualStyleBackColor = false;
+		BgGuardButton.BackColor = FluentTheme.SurfaceCardLight;
+		BgGuardButton.Font = FluentTheme.BoldFont;
+		BgGuardButton.Cursor = Cursors.Hand;
+		if (lidActive)
+		{
+			BgGuardButton.Text = "LID+LOCK GUARD: ON";
+			BgGuardButton.ForeColor = FluentTheme.StatusOnline;
+			BgGuardButton.FlatAppearance.BorderColor = FluentTheme.StatusOnline;
+			BgGuardButton.FlatAppearance.BorderSize = 1;
+			Tooltip?.SetToolTip(BgGuardButton, "Background Guard ACTIVE: Keeps running with laptop lid closed or Windows locked, and auto-recovers on Wi-Fi reconnect. Restores lid setting on exit.");
+		}
+		else
+		{
+			BgGuardButton.Text = "LOCK+WIFI GUARD: ON";
+			BgGuardButton.ForeColor = FluentTheme.StatusSky;
+			BgGuardButton.FlatAppearance.BorderColor = FluentTheme.Divider;
+			BgGuardButton.FlatAppearance.BorderSize = 1;
+			Tooltip?.SetToolTip(BgGuardButton, "Lid-close sleep override is OFF (safe for carrying laptop in bag). Lock keep-awake & Wi-Fi auto-reconnect remain ACTIVE. Click to enable lid-closed running.");
+		}
+		FluentTheme.ApplyRoundedCorners(BgGuardButton, 10);
+	}
+
+	private void BgGuardButton_Click(object sender, EventArgs e)
+	{
+		bool next = !PowerKeepAwakeManager.KeepAwakeOnLidClose;
+		PowerKeepAwakeManager.SetKeepAwakeOnLidClose(next);
+		UpdateBgGuardButtonVisual();
+	}
+
 	private void ScanButton_Click(object sender, EventArgs e)
 	{
 		if (!OperationIsInProgress)
 		{
-			ScanButton.Enabled = false;
-			SnifferButton.Enabled = false;
-			LimiterButton.Enabled = false;
-			OperationIsInProgress = true;
-			ResizeDone = false;
-			DeviceCountIndicator.Text = "Scanning...";
-			CurrentOperationStatusIndicator.Text = "SCANNING";
-			CurrentOperationStatusIndicator.ForeColor = FluentTheme.StatusSky;
-			DeviceList.EmptyListMsg = "Scanning local network for devices...";
-			OpIndicator.Image = Resources.color_error;
-			AliveTimer.Enabled = true;
-			Task.Run(() =>
-			{
-				Controller.RefreshClients(this);
-			});
+			BeginBackgroundScan(autoTriggered: false);
 			return;
 		}
 		using MessageBoxForm messageBoxForm = new MessageBoxForm("Info", Resources.ScanStillInProgress, MessageBoxIcon.Asterisk, MessageBoxButtons.OK);
@@ -716,6 +1001,60 @@ public class Main : Form, IView
 	private void AboutButton_Click(object sender, EventArgs e)
 	{
 		new AboutForm().ShowDialog();
+	}
+
+	private void UpdateWebFilterButtonVisual()
+	{
+		if (WebFilterButton == null)
+		{
+			return;
+		}
+		FluentTheme.StyleButton(WebFilterButton, isPrimary: false, iconKind: "filter");
+		if (WebFilterManager.IsActive)
+		{
+			int count = WebFilterManager.GetBlockedDomainsSnapshot().Count;
+			WebFilterButton.Text = "FILTER ON";
+			WebFilterButton.ForeColor = FluentTheme.StatusOnline;
+			WebFilterButton.FlatAppearance.BorderColor = FluentTheme.StatusOnline;
+			WebFilterButton.FlatAppearance.BorderSize = 1;
+			WebFilterButton.Image = FluentTheme.CreateVectorIcon("filter", FluentTheme.StatusOnline, 16);
+			if (Tooltip != null)
+			{
+				Tooltip.SetToolTip(WebFilterButton, $"Website & App Blocker ACTIVE ({count} rule(s)). Click to edit blocked sites/apps.");
+			}
+		}
+		else
+		{
+			WebFilterButton.Text = "WEB FILTER";
+			if (Tooltip != null)
+			{
+				Tooltip.SetToolTip(WebFilterButton, "Block specific websites & apps (e.g. YouTube, Facebook) on LAN devices or this PC");
+			}
+		}
+	}
+
+	private void WebFilterButton_Click(object sender, EventArgs e)
+	{
+		bool hasRedirected = Devices != null && Devices.Any((KeyValuePair<IPAddress, Device> d) => d.Value != null && d.Value.Redirected && !d.Value.IsLocalDevice && !d.Value.IsGateway);
+		using WebFilterForm filterForm = new WebFilterForm(hasRedirected);
+		if (filterForm.ShowDialog(this) == DialogResult.OK)
+		{
+			UpdateWebFilterButtonVisual();
+			if (filterForm.AutoRedirectRequested && !RedirectAllCheck.Checked && !BlockAll)
+			{
+				bool hasTargets = Devices != null && Devices.Any((KeyValuePair<IPAddress, Device> d) => d.Value != null && !d.Value.IsLocalDevice && !d.Value.IsGateway);
+				if (hasTargets && !OperationIsInProgress)
+				{
+					RedirectAllCheck_CheckedChanged(RedirectAllCheck, EventArgs.Empty);
+				}
+				else
+				{
+					RedirectAll = true;
+					RedirectAllCheck.Checked = true;
+					NetworkResilience.NotifyScanStarted();
+				}
+			}
+		}
 	}
 
 	private void OptionsButton_Click(object sender, EventArgs e)
@@ -795,21 +1134,17 @@ public class Main : Form, IView
 			{
 				keyValuePair.Value.Blocked = true;
 				keyValuePair.Value.Redirected = true;
+				keyValuePair.Value.Limited = device.Limited;
+				keyValuePair.Value.DownloadCap = device.DownloadCap;
+				keyValuePair.Value.UploadCap = device.UploadCap;
 			}
 		}
 		device.Blocked = true;
 		device.Redirected = true;
+		NetworkResilience.RememberPolicy(device);
 		DeviceList.UpdateObject(device);
 		OpIndicator.Image = Resources.icons8_ok_red;
-		if (!Blocker_Redirector.BRMainSwitch)
-		{
-			if (Blocker_Redirector.BRTask != null && Blocker_Redirector.BRTask.Status == TaskStatus.Running)
-			{
-				Blocker_Redirector.BRTask.Wait();
-			}
-			Blocker_Redirector.BRMainSwitch = true;
-			Blocker_Redirector.BlockAndRedirect();
-		}
+		StartBlockerRedirectorSafe();
 		if (!ValuesTimer.Enabled)
 		{
 			ValuesTimer.Enabled = true;
@@ -859,6 +1194,7 @@ public class Main : Form, IView
 			device.DownloadSpeed = (device.Redirected ? "0.0 KB/s" : "");
 			device.UploadSpeed = (device.Redirected ? "0.0 KB/s" : "");
 		}
+		NetworkResilience.RememberPolicy(device);
 		DeviceList.UpdateObject(device);
 		limiterSpeed.Dispose();
 	}
@@ -959,20 +1295,7 @@ public class Main : Form, IView
 				{
 					throw new CustomExceptions.DeviceNotInListException(Resources.DeviceNotFound);
 				}
-				keyValuePair.Value.Blocked = true;
-				device.Blocked = true;
-				device.DeviceStatus = "Offline";
-				DeviceList.UpdateObject(device);
-				OpIndicator.Image = Resources.icons8_ok_red;
-				if (!Blocker_Redirector.BRMainSwitch)
-				{
-					if (Blocker_Redirector.BRTask != null && Blocker_Redirector.BRTask.Status == TaskStatus.Running)
-					{
-						Blocker_Redirector.BRTask.Wait();
-					}
-					Blocker_Redirector.BRMainSwitch = true;
-					Blocker_Redirector.BlockAndRedirect();
-				}
+				ApplyDeviceBlock(device, syncCheckbox: false);
 			}
 			else if (NewValue == CheckState.Checked && ColumnIndex == 5 && !device.Blocked && !device.Redirected)
 			{
@@ -990,6 +1313,7 @@ public class Main : Form, IView
 				keyValuePair2.Value.Blocked = false;
 				device.Blocked = false;
 				device.DeviceStatus = "Online";
+				NetworkResilience.ClearPolicy(device.MAC);
 				DeviceList.UpdateObject(device);
 				await Scanner.RestoreDevice(device);
 				if (!Devices.Any((KeyValuePair<IPAddress, Device> D) => D.Value.Blocked))
@@ -1021,6 +1345,7 @@ public class Main : Form, IView
 				device.UploadCap = 0;
 				device.DownloadSpeed = "";
 				device.UploadSpeed = "";
+				NetworkResilience.ClearPolicy(device.MAC);
 				DeviceList.UpdateObject(device);
 				await Scanner.RestoreDevice(device);
 				if (!Devices.Any((KeyValuePair<IPAddress, Device> D) => D.Value.Redirected))
@@ -1132,6 +1457,9 @@ public class Main : Form, IView
 		}
 		if (!BlockAllCheck.Checked)
 		{
+			BlockAllCheck.Checked = true;
+			BlockAll = true;
+			NetworkResilience.NotifyScanStarted();
 			foreach (Device device in DeviceList.Objects.Cast<Device>().ToList())
 			{
 				if (!device.IsGateway && !device.IsLocalDevice && !device.Blocked)
@@ -1140,10 +1468,10 @@ public class Main : Form, IView
 					DeviceList.CheckSubItem(device, olvColumn6);
 				}
 			}
-			BlockAllCheck.Checked = true;
-			BlockAll = true;
 			return;
 		}
+		BlockAllCheck.Checked = false;
+		BlockAll = false;
 		foreach (Device device in DeviceList.Objects.Cast<Device>().ToList())
 		{
 			if (!device.IsGateway && !device.IsLocalDevice && device.Blocked)
@@ -1152,8 +1480,7 @@ public class Main : Form, IView
 				DeviceList.UncheckSubItem(device, olvColumn6);
 			}
 		}
-		BlockAllCheck.Checked = false;
-		BlockAll = false;
+		NetworkResilience.ClearAllRememberedPolicies();
 	}
 
 	private async void RedirectAllCheck_CheckedChanged(object sender, EventArgs e)
@@ -1164,6 +1491,9 @@ public class Main : Form, IView
 		}
 		if (!RedirectAllCheck.Checked)
 		{
+			RedirectAllCheck.Checked = true;
+			RedirectAll = true;
+			NetworkResilience.NotifyScanStarted();
 			foreach (Device device in DeviceList.Objects.Cast<Device>().ToList())
 			{
 				if (!device.IsGateway && !device.IsLocalDevice && !device.Redirected)
@@ -1172,10 +1502,10 @@ public class Main : Form, IView
 					DeviceList.CheckSubItem(device, olvColumn5);
 				}
 			}
-			RedirectAllCheck.Checked = true;
-			RedirectAll = true;
 			return;
 		}
+		RedirectAllCheck.Checked = false;
+		RedirectAll = false;
 		foreach (Device device in DeviceList.Objects.Cast<Device>().ToList())
 		{
 			if (!device.IsGateway && !device.IsLocalDevice && device.Redirected)
@@ -1184,8 +1514,7 @@ public class Main : Form, IView
 				DeviceList.UncheckSubItem(device, olvColumn5);
 			}
 		}
-		RedirectAllCheck.Checked = false;
-		RedirectAll = false;
+		NetworkResilience.ClearAllRememberedPolicies();
 	}
 
 	protected override void Dispose(bool disposing)
@@ -1228,6 +1557,7 @@ public class Main : Form, IView
 		this.FormHelpButton = new System.Windows.Forms.Button();
 		this.AboutButton = new System.Windows.Forms.Button();
 		this.SnifferButton = new System.Windows.Forms.Button();
+		this.WebFilterButton = new System.Windows.Forms.Button();
 		this.LimiterButton = new System.Windows.Forms.Button();
 		this.RedirectAllCheck = new System.Windows.Forms.CheckBox();
 		this.BlockAllCheck = new System.Windows.Forms.CheckBox();
@@ -1253,6 +1583,7 @@ public class Main : Form, IView
 		this.TitleLabel = new System.Windows.Forms.Label();
 		this.SubtitleLabel = new System.Windows.Forms.Label();
 		this.AdapterInfoBadge = new System.Windows.Forms.Label();
+		this.BgGuardButton = new System.Windows.Forms.Button();
 		this.HeaderBottomLine = new System.Windows.Forms.Panel();
 		this.ListWrapperPanel = new System.Windows.Forms.Panel();
 		this.ListCardPanel = new System.Windows.Forms.Panel();
@@ -1364,7 +1695,7 @@ public class Main : Form, IView
 		this.ScanButton.ImageList = this.ButtonIcons;
 		this.ScanButton.Location = new System.Drawing.Point(14, 14);
 		this.ScanButton.Name = "ScanButton";
-		this.ScanButton.Size = new System.Drawing.Size(100, 38);
+		this.ScanButton.Size = new System.Drawing.Size(92, 38);
 		this.ScanButton.TabIndex = 2;
 		this.ScanButton.Text = "SCAN";
 		this.ScanButton.TextAlign = System.Drawing.ContentAlignment.MiddleCenter;
@@ -1377,9 +1708,9 @@ public class Main : Form, IView
 		this.RefreshButton.FlatAppearance.BorderSize = 0;
 		this.RefreshButton.FlatStyle = System.Windows.Forms.FlatStyle.Flat;
 		this.RefreshButton.Font = new System.Drawing.Font("Segoe UI", 9f, System.Drawing.FontStyle.Regular, System.Drawing.GraphicsUnit.Point, 0);
-		this.RefreshButton.Location = new System.Drawing.Point(120, 14);
+		this.RefreshButton.Location = new System.Drawing.Point(111, 14);
 		this.RefreshButton.Name = "RefreshButton";
-		this.RefreshButton.Size = new System.Drawing.Size(96, 38);
+		this.RefreshButton.Size = new System.Drawing.Size(88, 38);
 		this.RefreshButton.TabIndex = 29;
 		this.RefreshButton.Text = "REFRESH";
 		this.RefreshButton.TextAlign = System.Drawing.ContentAlignment.MiddleCenter;
@@ -1392,9 +1723,9 @@ public class Main : Form, IView
 		this.OptionsButton.FlatAppearance.BorderSize = 0;
 		this.OptionsButton.FlatStyle = System.Windows.Forms.FlatStyle.Flat;
 		this.OptionsButton.Font = new System.Drawing.Font("Segoe UI", 9f, System.Drawing.FontStyle.Regular, System.Drawing.GraphicsUnit.Point, 0);
-		this.OptionsButton.Location = new System.Drawing.Point(424, 14);
+		this.OptionsButton.Location = new System.Drawing.Point(499, 14);
 		this.OptionsButton.Name = "OptionsButton";
-		this.OptionsButton.Size = new System.Drawing.Size(96, 38);
+		this.OptionsButton.Size = new System.Drawing.Size(88, 38);
 		this.OptionsButton.TabIndex = 30;
 		this.OptionsButton.Text = "OPTIONS";
 		this.OptionsButton.TextAlign = System.Drawing.ContentAlignment.MiddleCenter;
@@ -1407,9 +1738,9 @@ public class Main : Form, IView
 		this.FormHelpButton.FlatAppearance.BorderSize = 0;
 		this.FormHelpButton.FlatStyle = System.Windows.Forms.FlatStyle.Flat;
 		this.FormHelpButton.Font = new System.Drawing.Font("Segoe UI", 9f, System.Drawing.FontStyle.Regular, System.Drawing.GraphicsUnit.Point, 0);
-		this.FormHelpButton.Location = new System.Drawing.Point(526, 14);
+		this.FormHelpButton.Location = new System.Drawing.Point(592, 14);
 		this.FormHelpButton.Name = "FormHelpButton";
-		this.FormHelpButton.Size = new System.Drawing.Size(82, 38);
+		this.FormHelpButton.Size = new System.Drawing.Size(74, 38);
 		this.FormHelpButton.TabIndex = 31;
 		this.FormHelpButton.Text = "HELP";
 		this.FormHelpButton.TextAlign = System.Drawing.ContentAlignment.MiddleCenter;
@@ -1422,9 +1753,9 @@ public class Main : Form, IView
 		this.AboutButton.FlatAppearance.BorderSize = 0;
 		this.AboutButton.FlatStyle = System.Windows.Forms.FlatStyle.Flat;
 		this.AboutButton.Font = new System.Drawing.Font("Segoe UI", 9f, System.Drawing.FontStyle.Regular, System.Drawing.GraphicsUnit.Point, 0);
-		this.AboutButton.Location = new System.Drawing.Point(614, 14);
+		this.AboutButton.Location = new System.Drawing.Point(671, 14);
 		this.AboutButton.Name = "AboutButton";
-		this.AboutButton.Size = new System.Drawing.Size(86, 38);
+		this.AboutButton.Size = new System.Drawing.Size(80, 38);
 		this.AboutButton.TabIndex = 32;
 		this.AboutButton.Text = "ABOUT";
 		this.AboutButton.TextAlign = System.Drawing.ContentAlignment.MiddleCenter;
@@ -1437,9 +1768,9 @@ public class Main : Form, IView
 		this.SnifferButton.FlatAppearance.BorderSize = 0;
 		this.SnifferButton.FlatStyle = System.Windows.Forms.FlatStyle.Flat;
 		this.SnifferButton.Font = new System.Drawing.Font("Segoe UI", 9f, System.Drawing.FontStyle.Regular, System.Drawing.GraphicsUnit.Point, 0);
-		this.SnifferButton.Location = new System.Drawing.Point(324, 14);
+		this.SnifferButton.Location = new System.Drawing.Point(297, 14);
 		this.SnifferButton.Name = "SnifferButton";
-		this.SnifferButton.Size = new System.Drawing.Size(94, 38);
+		this.SnifferButton.Size = new System.Drawing.Size(88, 38);
 		this.SnifferButton.TabIndex = 36;
 		this.SnifferButton.Text = "SNIFFER";
 		this.SnifferButton.TextAlign = System.Drawing.ContentAlignment.MiddleCenter;
@@ -1447,14 +1778,29 @@ public class Main : Form, IView
 		this.Tooltip.SetToolTip(this.SnifferButton, "Start the Packet Sniffer");
 		this.SnifferButton.UseVisualStyleBackColor = false;
 		this.SnifferButton.Click += new System.EventHandler(this.SnifferButton_Click);
+		this.WebFilterButton.BackColor = System.Drawing.Color.White;
+		this.WebFilterButton.BackgroundImageLayout = System.Windows.Forms.ImageLayout.None;
+		this.WebFilterButton.FlatAppearance.BorderSize = 0;
+		this.WebFilterButton.FlatStyle = System.Windows.Forms.FlatStyle.Flat;
+		this.WebFilterButton.Font = new System.Drawing.Font("Segoe UI", 9f, System.Drawing.FontStyle.Regular, System.Drawing.GraphicsUnit.Point, 0);
+		this.WebFilterButton.Location = new System.Drawing.Point(390, 14);
+		this.WebFilterButton.Name = "WebFilterButton";
+		this.WebFilterButton.Size = new System.Drawing.Size(104, 38);
+		this.WebFilterButton.TabIndex = 38;
+		this.WebFilterButton.Text = "WEB FILTER";
+		this.WebFilterButton.TextAlign = System.Drawing.ContentAlignment.MiddleCenter;
+		this.WebFilterButton.TextImageRelation = System.Windows.Forms.TextImageRelation.ImageBeforeText;
+		this.Tooltip.SetToolTip(this.WebFilterButton, "Block specific websites & apps (e.g. YouTube, Facebook) on LAN devices or this PC");
+		this.WebFilterButton.UseVisualStyleBackColor = false;
+		this.WebFilterButton.Click += new System.EventHandler(this.WebFilterButton_Click);
 		this.LimiterButton.BackColor = System.Drawing.Color.White;
 		this.LimiterButton.BackgroundImageLayout = System.Windows.Forms.ImageLayout.None;
 		this.LimiterButton.FlatAppearance.BorderSize = 0;
 		this.LimiterButton.FlatStyle = System.Windows.Forms.FlatStyle.Flat;
 		this.LimiterButton.Font = new System.Drawing.Font("Segoe UI", 9f, System.Drawing.FontStyle.Regular, System.Drawing.GraphicsUnit.Point, 0);
-		this.LimiterButton.Location = new System.Drawing.Point(222, 14);
+		this.LimiterButton.Location = new System.Drawing.Point(204, 14);
 		this.LimiterButton.Name = "LimiterButton";
-		this.LimiterButton.Size = new System.Drawing.Size(96, 38);
+		this.LimiterButton.Size = new System.Drawing.Size(88, 38);
 		this.LimiterButton.TabIndex = 37;
 		this.LimiterButton.Text = "LIMITER";
 		this.LimiterButton.TextAlign = System.Drawing.ContentAlignment.MiddleCenter;
@@ -1641,6 +1987,7 @@ public class Main : Form, IView
 		this.HeaderPanel.Controls.Add(this.LogoBox);
 		this.HeaderPanel.Controls.Add(this.TitleLabel);
 		this.HeaderPanel.Controls.Add(this.SubtitleLabel);
+		this.HeaderPanel.Controls.Add(this.BgGuardButton);
 		this.HeaderPanel.Controls.Add(this.AdapterInfoBadge);
 		this.HeaderPanel.Controls.Add(this.HeaderBottomLine);
 		this.LogoBox.Location = new System.Drawing.Point(16, 12);
@@ -1656,6 +2003,14 @@ public class Main : Form, IView
 		this.SubtitleLabel.Location = new System.Drawing.Point(59, 34);
 		this.SubtitleLabel.Name = "SubtitleLabel";
 		this.SubtitleLabel.Text = "Network Guardian & Bandwidth Controller";
+		this.BgGuardButton.Anchor = System.Windows.Forms.AnchorStyles.Top | System.Windows.Forms.AnchorStyles.Right;
+		this.BgGuardButton.Location = new System.Drawing.Point(696, 15);
+		this.BgGuardButton.Name = "BgGuardButton";
+		this.BgGuardButton.Size = new System.Drawing.Size(182, 28);
+		this.BgGuardButton.TabIndex = 45;
+		this.BgGuardButton.TabStop = false;
+		this.BgGuardButton.Text = "LID+LOCK GUARD: ON";
+		this.BgGuardButton.Click += new System.EventHandler(this.BgGuardButton_Click);
 		this.AdapterInfoBadge.Anchor = System.Windows.Forms.AnchorStyles.Top | System.Windows.Forms.AnchorStyles.Right;
 		this.AdapterInfoBadge.Location = new System.Drawing.Point(886, 15);
 		this.AdapterInfoBadge.Name = "AdapterInfoBadge";
@@ -1686,6 +2041,7 @@ public class Main : Form, IView
 		this.BottomPanel.Controls.Add(this.RefreshButton);
 		this.BottomPanel.Controls.Add(this.LimiterButton);
 		this.BottomPanel.Controls.Add(this.SnifferButton);
+		this.BottomPanel.Controls.Add(this.WebFilterButton);
 		this.BottomPanel.Controls.Add(this.OptionsButton);
 		this.BottomPanel.Controls.Add(this.FormHelpButton);
 		this.BottomPanel.Controls.Add(this.AboutButton);
@@ -1696,7 +2052,7 @@ public class Main : Form, IView
 		this.Separator.Name = "Separator";
 
 		this.RightStatusPanel.Dock = System.Windows.Forms.DockStyle.Right;
-		this.RightStatusPanel.Width = 420;
+		this.RightStatusPanel.Width = 372;
 		this.RightStatusPanel.Name = "RightStatusPanel";
 		this.RightStatusPanel.Controls.Add(this.BlockAllCheck);
 		this.RightStatusPanel.Controls.Add(this.RedirectAllCheck);
@@ -1744,7 +2100,7 @@ public class Main : Form, IView
 
 		this.OpIndicator.Anchor = System.Windows.Forms.AnchorStyles.Top | System.Windows.Forms.AnchorStyles.Right;
 		this.OpIndicator.Image = NetStalker.Properties.Resources.color_ok;
-		this.OpIndicator.Location = new System.Drawing.Point(380, 21);
+		this.OpIndicator.Location = new System.Drawing.Point(332, 21);
 		this.OpIndicator.Name = "OpIndicator";
 		this.OpIndicator.Size = new System.Drawing.Size(26, 26);
 		this.OpIndicator.SizeMode = System.Windows.Forms.PictureBoxSizeMode.StretchImage;
@@ -1755,7 +2111,7 @@ public class Main : Form, IView
 		base.AutoScaleMode = System.Windows.Forms.AutoScaleMode.Font;
 		this.BackColor = FluentTheme.MicaBackground;
 		base.ClientSize = new System.Drawing.Size(1320, 640);
-		this.MinimumSize = new System.Drawing.Size(1160, 560);
+		this.MinimumSize = new System.Drawing.Size(1180, 560);
 		base.Controls.Add(this.ListWrapperPanel);
 		base.Controls.Add(this.BottomPanel);
 		base.Controls.Add(this.HeaderPanel);

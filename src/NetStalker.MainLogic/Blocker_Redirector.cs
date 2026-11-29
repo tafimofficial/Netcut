@@ -19,6 +19,39 @@ public class Blocker_Redirector
 
 	public static bool BRMainSwitch;
 
+	private static LibPcapLiveDevice ResolveCaptureDeviceSafe()
+	{
+		try
+		{
+			CaptureDeviceList freshList = CaptureDeviceList.New();
+			foreach (ILiveDevice item in freshList)
+			{
+				if (item is LibPcapLiveDevice dev)
+				{
+					if ((!string.IsNullOrEmpty(AppConfiguration.AdapterName) && string.Equals(dev.Name, AppConfiguration.AdapterName, StringComparison.OrdinalIgnoreCase)) ||
+						(!string.IsNullOrEmpty(AppConfiguration.FriendlyName) && string.Equals(dev.Interface?.FriendlyName, AppConfiguration.FriendlyName, StringComparison.OrdinalIgnoreCase)))
+					{
+						return dev;
+					}
+				}
+			}
+			if (AppConfiguration.LocalIp != null && !AppConfiguration.LocalIp.Equals(IPAddress.None))
+			{
+				foreach (ILiveDevice item2 in freshList)
+				{
+					if (item2 is LibPcapLiveDevice dev2 && dev2.Interface?.Addresses != null && dev2.Interface.Addresses.Any((PcapAddress a) => a.Addr?.ipAddress?.Equals(AppConfiguration.LocalIp) == true))
+					{
+						return dev2;
+					}
+				}
+			}
+		}
+		catch
+		{
+		}
+		return null;
+	}
+
 	public static void BlockAndRedirect()
 	{
 		if (!BRMainSwitch)
@@ -34,31 +67,89 @@ public class Blocker_Redirector
 				Settings.Default.Save();
 			}
 		}
+		if (string.IsNullOrEmpty(Settings.Default.GatewayMac))
+		{
+			System.Net.NetworkInformation.PhysicalAddress gwMac = Tools.ResolveGatewayMacWithRetry(AppConfiguration.GatewayIp, 4, 150);
+			if (gwMac != null)
+			{
+				Settings.Default.GatewayMac = gwMac.ToString();
+				Settings.Default.Save();
+			}
+		}
+
 		if (BRDevice == null)
 		{
-			BRDevice = (LibPcapLiveDevice)CaptureDeviceList.New()[AppConfiguration.AdapterName];
+			BRDevice = ResolveCaptureDeviceSafe();
 		}
-		BRDevice.Open(DeviceModes.Promiscuous);
-		BRDevice.Filter = "ip";
-		BRDevice.OnPacketArrival += OnPacketArrival;
-		if (!BRDevice.Opened || BRDevice.Started)
+		if (BRDevice == null)
 		{
 			return;
 		}
-		BRDevice.StartCapture();
-		BRTask = Task.Run(() =>
+		try
 		{
-			while (BRMainSwitch)
+			if (!BRDevice.Opened)
 			{
-				SpoofClients();
-				Thread.Sleep(1000);
+				try
+				{
+					DeviceConfiguration config = new DeviceConfiguration
+					{
+						Mode = DeviceModes.Promiscuous,
+						ReadTimeout = 50,
+						Immediate = true
+					};
+					config.ConfigurationFailed += (_, _) => { };
+					BRDevice.Open(config);
+				}
+				catch
+				{
+					if (!BRDevice.Opened)
+					{
+						BRDevice.Open(DeviceModes.Promiscuous);
+					}
+				}
 			}
-		});
+			BRDevice.Filter = "ip";
+			BRDevice.OnPacketArrival -= OnPacketArrival;
+			BRDevice.OnPacketArrival += OnPacketArrival;
+			if (!BRDevice.Opened)
+			{
+				return;
+			}
+			if (!BRDevice.Started)
+			{
+				BRDevice.StartCapture();
+			}
+		}
+		catch
+		{
+			return;
+		}
+		if (BRTask == null || BRTask.IsCompleted)
+		{
+			BRTask = Task.Run(() =>
+			{
+				while (BRMainSwitch)
+				{
+					try
+					{
+						if (BRDevice == null || !BRDevice.Opened)
+						{
+							break;
+						}
+						SpoofClients();
+					}
+					catch
+					{
+					}
+					Thread.Sleep(1000);
+				}
+			});
+		}
 	}
 
 	public static void OnPacketArrival(object sender, PacketCapture packetCapture)
 	{
-		if (!BRMainSwitch)
+		if (!BRMainSwitch || Main.Devices == null || BRDevice == null || AppConfiguration.GatewayMac == null)
 		{
 			return;
 		}
@@ -68,15 +159,25 @@ public class Blocker_Redirector
 		{
 			return;
 		}
-		Device value = Main.Devices.FirstOrDefault((KeyValuePair<IPAddress, Device> D) => D.Value.MAC.Equals(packet2.SourceHardwareAddress)).Value;
+		Device value = Main.Devices.FirstOrDefault((KeyValuePair<IPAddress, Device> D) => D.Value.MAC != null && D.Value.MAC.Equals(packet2.SourceHardwareAddress)).Value;
 		if (value != null && value.Redirected && !value.IsLocalDevice && !value.IsGateway)
 		{
+			if (WebFilterManager.ShouldBlockOutbound(packet2, value, BRDevice))
+			{
+				return;
+			}
 			if (value.UploadCap == 0 || value.UploadCap > value.PacketsSentSinceLastReset)
 			{
 				packet2.SourceHardwareAddress = BRDevice.MacAddress;
 				packet2.DestinationHardwareAddress = AppConfiguration.GatewayMac;
-				BRDevice.SendPacket(packet2);
-				value.PacketsSentSinceLastReset += packet2.Bytes.Length;
+				try
+				{
+					BRDevice.SendPacket(packet2);
+					value.PacketsSentSinceLastReset += packet2.Bytes.Length;
+				}
+				catch
+				{
+				}
 			}
 		}
 		else if (packet2.SourceHardwareAddress.Equals(AppConfiguration.GatewayMac))
@@ -86,8 +187,14 @@ public class Blocker_Redirector
 			{
 				packet2.SourceHardwareAddress = BRDevice.MacAddress;
 				packet2.DestinationHardwareAddress = value2.MAC;
-				BRDevice.SendPacket(packet2);
-				value2.PacketsReceivedSinceLastReset += packet2.Bytes.Length;
+				try
+				{
+					BRDevice.SendPacket(packet2);
+					value2.PacketsReceivedSinceLastReset += packet2.Bytes.Length;
+				}
+				catch
+				{
+				}
 			}
 		}
 	}
@@ -113,39 +220,112 @@ public class Blocker_Redirector
 
 	public static void ConstructAndSendArp(Device device, BROperation Operation)
 	{
-		if (Operation == BROperation.Spoof)
+		if (BRDevice == null || !BRDevice.Opened || BRDevice.MacAddress == null || device == null || device.MAC == null || AppConfiguration.GatewayMac == null || AppConfiguration.GatewayMac.Equals(System.Net.NetworkInformation.PhysicalAddress.None))
 		{
-			ArpPacket payloadPacket = new ArpPacket(ArpOperation.Request, device.MAC, device.IP, BRDevice.MacAddress, AppConfiguration.GatewayIp);
-			EthernetPacket p = new EthernetPacket(BRDevice.MacAddress, device.MAC, EthernetType.Arp)
+			return;
+		}
+		try
+		{
+			if (Operation == BROperation.Spoof)
 			{
-				PayloadPacket = payloadPacket
-			};
-			ArpPacket payloadPacket2 = new ArpPacket(ArpOperation.Request, AppConfiguration.GatewayMac, AppConfiguration.GatewayIp, BRDevice.MacAddress, device.IP);
-			EthernetPacket p2 = new EthernetPacket(BRDevice.MacAddress, AppConfiguration.GatewayMac, EthernetType.Arp)
+				ArpPacket payloadPacket = new ArpPacket(ArpOperation.Request, device.MAC, device.IP, BRDevice.MacAddress, AppConfiguration.GatewayIp);
+				EthernetPacket p = new EthernetPacket(BRDevice.MacAddress, device.MAC, EthernetType.Arp)
+				{
+					PayloadPacket = payloadPacket
+				};
+				ArpPacket payloadPacket2 = new ArpPacket(ArpOperation.Request, AppConfiguration.GatewayMac, AppConfiguration.GatewayIp, BRDevice.MacAddress, device.IP);
+				EthernetPacket p2 = new EthernetPacket(BRDevice.MacAddress, AppConfiguration.GatewayMac, EthernetType.Arp)
+				{
+					PayloadPacket = payloadPacket2
+				};
+				BRDevice.SendPacket(p);
+				if (device.Redirected)
+				{
+					BRDevice.SendPacket(p2);
+				}
+			}
+			else
 			{
-				PayloadPacket = payloadPacket2
-			};
-			BRDevice.SendPacket(p);
-			if (device.Redirected)
-			{
-				BRDevice.SendPacket(p2);
+				ArpPacket payloadPacket3 = new ArpPacket(ArpOperation.Response, BRDevice.MacAddress, AppConfiguration.LocalIp, device.MAC, device.IP);
+				EthernetPacket p3 = new EthernetPacket(device.MAC, BRDevice.MacAddress, EthernetType.Arp)
+				{
+					PayloadPacket = payloadPacket3
+				};
+				ArpPacket payloadPacket4 = new ArpPacket(ArpOperation.Response, BRDevice.MacAddress, AppConfiguration.LocalIp, AppConfiguration.GatewayMac, AppConfiguration.GatewayIp);
+				EthernetPacket p4 = new EthernetPacket(AppConfiguration.GatewayMac, BRDevice.MacAddress, EthernetType.Arp)
+				{
+					PayloadPacket = payloadPacket4
+				};
+				BRDevice.SendPacket(p4);
+				BRDevice.SendPacket(p3);
 			}
 		}
-		else
+		catch
 		{
-			ArpPacket payloadPacket3 = new ArpPacket(ArpOperation.Response, BRDevice.MacAddress, AppConfiguration.LocalIp, device.MAC, device.IP);
-			EthernetPacket p3 = new EthernetPacket(device.MAC, BRDevice.MacAddress, EthernetType.Arp)
-			{
-				PayloadPacket = payloadPacket3
-			};
-			ArpPacket payloadPacket4 = new ArpPacket(ArpOperation.Response, BRDevice.MacAddress, AppConfiguration.LocalIp, AppConfiguration.GatewayMac, AppConfiguration.GatewayIp);
-			EthernetPacket p4 = new EthernetPacket(AppConfiguration.GatewayMac, BRDevice.MacAddress, EthernetType.Arp)
-			{
-				PayloadPacket = payloadPacket4
-			};
-			BRDevice.SendPacket(p4);
-			BRDevice.SendPacket(p3);
 		}
+	}
+
+	private static void StopAndDisposeBRDeviceSafe()
+	{
+		if (BRTask != null)
+		{
+			try
+			{
+				if (BRTask.Status == TaskStatus.Running)
+				{
+					BRTask.Wait(800);
+				}
+				BRTask.Dispose();
+			}
+			catch
+			{
+			}
+			BRTask = null;
+		}
+		if (BRDevice != null)
+		{
+			try
+			{
+				BRDevice.OnPacketArrival -= OnPacketArrival;
+			}
+			catch
+			{
+			}
+			try
+			{
+				if (BRDevice.Opened && BRDevice.Started)
+				{
+					BRDevice.StopCapture();
+				}
+			}
+			catch
+			{
+			}
+			try
+			{
+				if (BRDevice.Opened)
+				{
+					BRDevice.Close();
+				}
+			}
+			catch
+			{
+			}
+			try
+			{
+				BRDevice.Dispose();
+			}
+			catch
+			{
+			}
+			BRDevice = null;
+		}
+	}
+
+	public static void PauseForNetworkDrop()
+	{
+		BRMainSwitch = false;
+		StopAndDisposeBRDeviceSafe();
 	}
 
 	public static void CLoseBR()
@@ -160,27 +340,6 @@ public class Blocker_Redirector
 				device.Value.Limited = false;
 			}
 		}
-		if (BRTask != null)
-		{
-			if (BRTask.Status == TaskStatus.Running)
-			{
-				BRTask.Wait();
-			}
-			BRTask.Dispose();
-			BRTask = null;
-		}
-		if (BRDevice != null)
-		{
-			if (BRDevice.Opened && BRDevice.Started)
-			{
-				BRDevice.StopCapture();
-			}
-			if (BRDevice.Opened)
-			{
-				BRDevice.Close();
-			}
-			BRDevice.Dispose();
-			BRDevice = null;
-		}
+		StopAndDisposeBRDeviceSafe();
 	}
 }

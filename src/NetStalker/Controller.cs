@@ -20,8 +20,10 @@ public static class Controller
 	{
 		Application.ApplicationExit += (object sender, EventArgs e) =>
 		{
+			NetworkResilience.StopMonitoring();
 			Blocker_Redirector.CLoseBR();
 			Scanner.CloseAllCaptures(view);
+			PowerKeepAwakeManager.RestoreOnExit();
 			ToastAPI.ClearNotificationHistory();
 			ToastAPI.DestroyAPI();
 		};

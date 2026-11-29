@@ -213,6 +213,11 @@ public static class FluentTheme
 					g.FillEllipse(brush, 7.1f, 4.4f, 1.8f, 1.8f);
 					break;
 
+				case "filter":
+					g.DrawEllipse(pen, 2.2f, 2.2f, 11.6f, 11.6f);
+					g.DrawLine(pen, 4.2f, 11.8f, 11.8f, 4.2f);
+					break;
+
 				case "play":
 					g.FillPolygon(brush, new PointF[] { new PointF(4, 3), new PointF(13, 8), new PointF(4, 13) });
 					break;

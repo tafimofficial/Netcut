@@ -66,6 +66,14 @@ Click the "SCAN" button at the bottom. NetVanguard will perform a fast ARP disco
   - Select a device from the list and click "SNIFFER".
   - View real-time packets, domains, and protocols for that target.
 
+* Website & App Blocker (WEB FILTER):
+  - Click "WEB FILTER" at the bottom toolbar to block websites AND apps (e.g., YouTube, Facebook, Instagram, TikTok, or any custom domain/URL) across redirected LAN devices — plus optional "Also block on This PC".
+  - Click quick presets or paste a URL and click "ADD LINK", then click "SAVE & APPLY".
+
+* Background Guard (Lid Close, Windows Lock & Wi-Fi Auto-Resume):
+  - Keeps NetVanguard active even when Windows is locked (Win + L) or the laptop lid is closed ("LID+LOCK GUARD: ON" in the top bar; automatically restores original Windows lid-close setting when NetVanguard exits).
+  - Automatically pauses and resumes scanning/blocking/filtering when Wi-Fi disconnects and reconnects without needing to restart or click Refresh.
+
 * Rename Device:
   - Right-click any device and select "Set Name".
 
