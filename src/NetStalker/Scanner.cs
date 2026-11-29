@@ -5,6 +5,7 @@ using System.Diagnostics;
 using System.Linq;
 using System.Net;
 using System.Net.NetworkInformation;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 using NetStalker.MainLogic;
@@ -19,11 +20,13 @@ public static class Scanner
 {
 	private const int FastScanMinMs = 1200;
 
-	private const int FastScanMaxMs = 2500;
+	private const int FastScanMaxMs = 2200;
 
 	private const int FastScanIdleExitMs = 550;
 
 	private const int DnsResolveTimeoutMs = 1200;
+
+	private const int MibIpNetTypeDynamic = 3;
 
 	private static readonly PhysicalAddress ZeroMac = PhysicalAddress.Parse("00-00-00-00-00-00");
 
@@ -50,6 +53,24 @@ public static class Scanner
 	private static long LastDiscoveryTicks;
 
 	private static PacketArrivalEventHandler ActivePacketHandler;
+
+	private static CancellationTokenSource ScanCts;
+
+	private static IView LastView;
+
+	[DllImport("iphlpapi.dll", SetLastError = true)]
+	private static extern int GetIpNetTable(IntPtr pIpNetTable, ref int pdwSize, bool bOrder);
+
+	[StructLayout(LayoutKind.Sequential)]
+	private struct MIB_IPNETROW
+	{
+		public int dwIndex;
+		public int dwPhysAddrLen;
+		[MarshalAs(UnmanagedType.ByValArray, SizeConst = 8)]
+		public byte[] bPhysAddr;
+		public int dwAddr;
+		public int dwType;
+	}
 
 	private static LibPcapLiveDevice ResolveCaptureDevice(string interfaceFriendlyName)
 	{
@@ -150,11 +171,195 @@ public static class Scanner
 		}
 	}
 
+	private static int GetActiveInterfaceIndex()
+	{
+		try
+		{
+			foreach (NetworkInterface nic in NetworkInterface.GetAllNetworkInterfaces())
+			{
+				if (nic.OperationalStatus != OperationalStatus.Up)
+				{
+					continue;
+				}
+				IPInterfaceProperties props = nic.GetIPProperties();
+				if (props?.UnicastAddresses != null && props.UnicastAddresses.Any((UnicastIPAddressInformation u) => u.Address != null && u.Address.Equals(myipaddress)))
+				{
+					return props.GetIPv4Properties()?.Index ?? 0;
+				}
+			}
+		}
+		catch
+		{
+		}
+		return 0;
+	}
+
+	private static void SeedFromKernelArpCache(IView view, CancellationToken token)
+	{
+		if (myipaddress == null || myipaddress.Equals(IPAddress.None))
+		{
+			return;
+		}
+		int activeIfIndex = GetActiveInterfaceIndex();
+		List<IPAddress> cachedIps = new List<IPAddress>();
+
+		try
+		{
+			int size = 0;
+			GetIpNetTable(IntPtr.Zero, ref size, false);
+			if (size <= 0)
+			{
+				return;
+			}
+			IntPtr buffer = Marshal.AllocCoTaskMem(size);
+			try
+			{
+				if (GetIpNetTable(buffer, ref size, false) != 0)
+				{
+					return;
+				}
+				int count = Marshal.ReadInt32(buffer);
+				IntPtr rowPtr = IntPtr.Add(buffer, 4);
+				int rowSize = Marshal.SizeOf(typeof(MIB_IPNETROW));
+				for (int i = 0; i < count; i++)
+				{
+					MIB_IPNETROW row = (MIB_IPNETROW)Marshal.PtrToStructure(rowPtr, typeof(MIB_IPNETROW));
+					rowPtr = IntPtr.Add(rowPtr, rowSize);
+					if (row.dwType != MibIpNetTypeDynamic || row.dwPhysAddrLen != 6)
+					{
+						continue;
+					}
+					if (activeIfIndex > 0 && row.dwIndex != activeIfIndex)
+					{
+						continue;
+					}
+					IPAddress ip = new IPAddress(BitConverter.GetBytes(row.dwAddr));
+					if (!Tools.AreCompatibleIPs(ip, myipaddress, AppConfiguration.NetworkSize))
+					{
+						continue;
+					}
+					byte[] macBytes = new byte[6];
+					Array.Copy(row.bPhysAddr, macBytes, 6);
+					// Skip multicast or broadcast MACs
+					if ((macBytes[0] & 0x01) != 0)
+					{
+						continue;
+					}
+					PhysicalAddress mac = new PhysicalAddress(macBytes);
+					if (mac.Equals(ZeroMac) || mac.Equals(BroadcastMac))
+					{
+						continue;
+					}
+					RegisterDevice(ip, mac, view);
+					cachedIps.Add(ip);
+				}
+			}
+			finally
+			{
+				Marshal.FreeCoTaskMem(buffer);
+			}
+		}
+		catch
+		{
+		}
+
+		// Verify cached entries asynchronously with SendARP so live ones refresh timestamp.
+		if (cachedIps.Count > 0)
+		{
+			_ = Task.Run(() =>
+			{
+				Parallel.ForEach(cachedIps, new ParallelOptions { MaxDegreeOfParallelism = 16, CancellationToken = token }, (IPAddress ip) =>
+				{
+					if (token.IsCancellationRequested)
+					{
+						return;
+					}
+					PhysicalAddress confirmedMac = Tools.ResolveMacViaArp(ip);
+					if (confirmedMac != null)
+					{
+						RegisterDevice(ip, confirmedMac, view);
+					}
+				});
+			}, token);
+		}
+	}
+
+	private static void StartSendArpSweep(IView view, CancellationToken token)
+	{
+		if (myipaddress == null || myipaddress.Equals(IPAddress.None) || view == null)
+		{
+			return;
+		}
+		string localSubnet24 = Tools.GetRoot(myipaddress, 1);
+		if (string.IsNullOrEmpty(localSubnet24))
+		{
+			return;
+		}
+
+		Task.Run(() =>
+		{
+			try
+			{
+				ThreadPool.GetMinThreads(out int minWorker, out int minIo);
+				if (minWorker < 64 || minIo < 64)
+				{
+					ThreadPool.SetMinThreads(Math.Max(64, minWorker), Math.Max(64, minIo));
+				}
+
+				// Probe /24 hosts not yet found using 32 concurrent Windows SendARP workers
+				// (avoids overflowing the Wi-Fi AP/Windows ARP queue while discovering sleeping phones).
+				Parallel.For(1, 255, new ParallelOptions { MaxDegreeOfParallelism = 32, CancellationToken = token }, (int host) =>
+				{
+					if (token.IsCancellationRequested)
+					{
+						return;
+					}
+					if (!IPAddress.TryParse(localSubnet24 + host, out IPAddress targetIp))
+					{
+						return;
+					}
+					bool alreadyKnown;
+					lock (ClientLock)
+					{
+						alreadyKnown = ClientList != null && ClientList.ContainsKey(targetIp);
+					}
+					if (alreadyKnown)
+					{
+						return;
+					}
+					PhysicalAddress mac = Tools.ResolveMacViaArp(targetIp);
+					if (mac != null && !mac.Equals(ZeroMac) && !mac.Equals(BroadcastMac))
+					{
+						RegisterDevice(targetIp, mac, view);
+					}
+				});
+			}
+			catch (OperationCanceledException)
+			{
+			}
+			catch
+			{
+			}
+		}, token);
+	}
+
 	public static void StartScan(IView view, string InterfaceFriendlyName)
 	{
+		LastView = view;
 		myipaddress = AppConfiguration.LocalIp;
 		Root = Tools.GetRoot(myipaddress, AppConfiguration.NetworkSize);
 		BackgroundScanDisabled = true;
+
+		try
+		{
+			ScanCts?.Cancel();
+			ScanCts?.Dispose();
+		}
+		catch
+		{
+		}
+		ScanCts = new CancellationTokenSource();
+		CancellationToken scanToken = ScanCts.Token;
 
 		if (capturedevice != null)
 		{
@@ -212,13 +417,17 @@ public static class Scanner
 			capturedevice.StartCapture();
 		}
 
-		// Seed local machine immediately so it appears right away.
+		// Seed local machine & Windows dynamic ARP table immediately (0-5ms).
 		if (myipaddress != null && !myipaddress.Equals(IPAddress.None) && capturedevice.MacAddress != null)
 		{
 			RegisterDevice(myipaddress, capturedevice.MacAddress, view);
 		}
+		SeedFromKernelArpCache(view, scanToken);
 
 		Interlocked.Exchange(ref LastDiscoveryTicks, DateTime.UtcNow.Ticks);
+
+		// Kick off Windows kernel SendARP sweep in background for sleeping Wi-Fi phones.
+		StartSendArpSweep(view, scanToken);
 
 		ScannerTask = Task.Run(async () =>
 		{
@@ -226,17 +435,10 @@ public static class Scanner
 			{
 				Stopwatch stopwatch = Stopwatch.StartNew();
 				await ProbeDevices().ConfigureAwait(false);
-				bool secondSweepSent = false;
 
-				while (stopwatch.ElapsedMilliseconds < FastScanMaxMs)
+				while (stopwatch.ElapsedMilliseconds < FastScanMaxMs && !scanToken.IsCancellationRequested)
 				{
-					await Task.Delay(100).ConfigureAwait(false);
-
-					if (!secondSweepSent && stopwatch.ElapsedMilliseconds >= 220)
-					{
-						secondSweepSent = true;
-						_ = ProbeDevices();
-					}
+					await Task.Delay(100, scanToken).ConfigureAwait(false);
 
 					long elapsed = stopwatch.ElapsedMilliseconds;
 					int pct = Math.Min(99, (int)((float)elapsed / FastScanMaxMs * 100f));
@@ -263,6 +465,10 @@ public static class Scanner
 				stopwatch.Stop();
 				Main.OperationIsInProgress = false;
 				BackgroundScanStart(view);
+			}
+			catch (OperationCanceledException)
+			{
+				Main.OperationIsInProgress = false;
 			}
 			catch (Exception ex)
 			{
@@ -414,6 +620,11 @@ public static class Scanner
 			{
 				SendArpProbe(targetIp);
 			}
+			// Pace broadcast bursts to prevent overflowing Wi-Fi AP transmit queues.
+			if (i % 16 == 0)
+			{
+				Thread.Sleep(15);
+			}
 		}
 	}
 
@@ -424,6 +635,12 @@ public static class Scanner
 			if (capturedevice == null || !capturedevice.Opened)
 			{
 				return;
+			}
+
+			if (LastView != null && !Main.OperationIsInProgress)
+			{
+				CancellationToken token = ScanCts?.Token ?? CancellationToken.None;
+				SeedFromKernelArpCache(LastView, token);
 			}
 
 			// Always probe the gateway first so the router appears almost immediately.
@@ -575,6 +792,15 @@ public static class Scanner
 	public static void CloseAllCaptures(IView view = null)
 	{
 		BackgroundScanDisabled = true;
+		try
+		{
+			ScanCts?.Cancel();
+			ScanCts?.Dispose();
+			ScanCts = null;
+		}
+		catch
+		{
+		}
 		StopDiscoveryTimer();
 		DetachAndCloseCaptureDevice();
 		if (ScannerTask != null)
