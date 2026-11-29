@@ -88,10 +88,6 @@ public class Main : Form, IView
 
 	public PictureBox OpIndicator;
 
-	private Label Divider2;
-
-	private FlowLayoutPanel MainPanel;
-
 	private Button RefreshButton;
 
 	private Button OptionsButton;
@@ -126,6 +122,24 @@ public class Main : Form, IView
 
 	private CheckBox BlockAllCheck;
 
+	private Panel HeaderPanel;
+
+	private PictureBox LogoBox;
+
+	private Label TitleLabel;
+
+	private Label SubtitleLabel;
+
+	private Label AdapterInfoBadge;
+
+	private Panel HeaderBottomLine;
+
+	private Panel ListWrapperPanel;
+
+	private Panel ListCardPanel;
+
+	private Panel RightStatusPanel;
+
 	public static bool BlockAll { get; set; }
 
 	public static bool RedirectAll { get; set; }
@@ -156,7 +170,14 @@ public class Main : Form, IView
 	public Main(string[] args = null)
 	{
 		InitializeComponent();
-		olvColumn1.ImageGetter = (object rowObject) => ((Device)rowObject).IsGateway ? "router" : "pc";
+		DoubleBuffered = true;
+		olvColumn1.ImageGetter = (object rowObject) =>
+		{
+			Device d = rowObject as Device;
+			if (d == null) return "pc";
+			if (d.IsGateway) return "router";
+			return d.IsLocalDevice ? "local" : "pc";
+		};
 		olvColumn1.GroupKeyGetter = (object rowObject) =>
 		{
 			Device device = rowObject as Device;
@@ -175,26 +196,50 @@ public class Main : Form, IView
 			{
 				if (e.Column == olvColumn4)
 				{
-					if (device.Blocked)
+					if (device.Blocked && !device.Redirected)
 					{
 						e.SubItem.ForeColor = FluentTheme.StatusBlocked;
+						e.SubItem.Font = FluentTheme.BoldFont;
 					}
-					else if (device.IsGateway)
+					else if (device.Redirected)
+					{
+						e.SubItem.ForeColor = FluentTheme.StatusWarning;
+						e.SubItem.Font = FluentTheme.BoldFont;
+					}
+					else if (device.IsGateway || string.Equals(device.DeviceStatus, "Online", StringComparison.OrdinalIgnoreCase))
 					{
 						e.SubItem.ForeColor = FluentTheme.StatusOnline;
+						e.SubItem.Font = FluentTheme.BoldFont;
 					}
 					else
 					{
 						e.SubItem.ForeColor = FluentTheme.TextSecondary;
 					}
 				}
-				else if (e.Column == olvColumn1 && device.IsGateway)
+				else if (e.Column == olvColumn1)
 				{
-					e.SubItem.ForeColor = FluentTheme.StatusOnline;
+					if (device.IsGateway)
+					{
+						e.SubItem.ForeColor = FluentTheme.StatusOnline;
+						e.SubItem.Font = FluentTheme.BoldFont;
+					}
+					else if (device.IsLocalDevice)
+					{
+						e.SubItem.ForeColor = FluentTheme.StatusSky;
+						e.SubItem.Font = FluentTheme.BoldFont;
+					}
 				}
-				else if ((e.Column == olvColumn8 || e.Column == olvColumn7) && device.Limited)
+				else if (e.Column == olvColumn8 || e.Column == olvColumn7)
 				{
-					e.SubItem.ForeColor = FluentTheme.StatusWarning;
+					if (device.Limited)
+					{
+						e.SubItem.ForeColor = FluentTheme.StatusWarning;
+						e.SubItem.Font = FluentTheme.BoldFont;
+					}
+					else if (device.Redirected)
+					{
+						e.SubItem.ForeColor = FluentTheme.StatusSky;
+					}
 				}
 			}
 		};
@@ -360,6 +405,57 @@ public class Main : Form, IView
 		}
 	}
 
+	public void UpdateHeaderAdapterInfo()
+	{
+		if (AdapterInfoBadge == null || AdapterInfoBadge.IsDisposed)
+		{
+			return;
+		}
+		string nicName = string.IsNullOrEmpty(Settings.Default.FriendlyName) ? "No Adapter Selected" : Settings.Default.FriendlyName;
+		string localIp = string.IsNullOrEmpty(Settings.Default.LocalIp) ? "--" : Settings.Default.LocalIp;
+		string gwIp = string.IsNullOrEmpty(Settings.Default.Gateway) ? "--" : Settings.Default.Gateway;
+		AdapterInfoBadge.Text = $"  {nicName}   •   IP: {localIp}   •   GW: {gwIp}  ";
+	}
+
+	private void AdjustColumnWidths()
+	{
+		if (DeviceList == null || DeviceList.IsDisposed || DeviceList.ClientSize.Width <= 100)
+		{
+			return;
+		}
+		int totalWidth = DeviceList.ClientSize.Width - 6;
+		const int fixedIpWidth = 148;
+		const int fixedMacWidth = 146;
+		const int fixedStatusWidth = 96;
+		const int fixedRedirectWidth = 76;
+		const int fixedBlockWidth = 68;
+		int fixedSum = fixedIpWidth + fixedMacWidth + fixedStatusWidth + fixedRedirectWidth + fixedBlockWidth;
+		int flexWidth = Math.Max(420, totalWidth - fixedSum);
+
+		int nameWidth = Math.Max(140, (int)(flexWidth * 0.34f));
+		int vendorWidth = Math.Max(120, (int)(flexWidth * 0.28f));
+		int downWidth = Math.Max(95, (int)(flexWidth * 0.19f));
+		int upWidth = Math.Max(95, flexWidth - nameWidth - vendorWidth - downWidth);
+
+		DeviceList.BeginUpdate();
+		try
+		{
+			olvColumn1.Width = fixedIpWidth;
+			olvColumn2.Width = fixedMacWidth;
+			olvColumn3.Width = nameWidth;
+			olvColumn9.Width = vendorWidth;
+			olvColumn4.Width = fixedStatusWidth;
+			olvColumn5.Width = fixedRedirectWidth;
+			olvColumn6.Width = fixedBlockWidth;
+			olvColumn8.Width = downWidth;
+			olvColumn7.Width = upWidth;
+		}
+		finally
+		{
+			DeviceList.EndUpdate();
+		}
+	}
+
 	public void ApplyModernTheme()
 	{
 		Text = "NetVanguard - Network Guardian & Bandwidth Controller";
@@ -374,45 +470,72 @@ public class Main : Form, IView
 		olvColumn6.Text = "Block";
 		olvColumn8.Text = "Download Cap";
 		olvColumn7.Text = "Upload Cap";
-		
-		DeviceList.EmptyListMsg = "No devices detected. Click SCAN to discover network.";
+
+		DeviceList.EmptyListMsg = "No devices detected yet. Click SCAN to discover your network.";
 		if (ListOverlay != null)
 		{
-			ListOverlay.Font = new Font("Segoe UI Semibold", 14f, FontStyle.Bold);
+			ListOverlay.Font = new Font("Segoe UI Semibold", 13.5f, FontStyle.Bold);
 			ListOverlay.BackColor = FluentTheme.ListBackground;
 			ListOverlay.TextColor = FluentTheme.TextSecondary;
 		}
 
 		BackColor = FluentTheme.MicaBackground;
 		ForeColor = FluentTheme.TextPrimary;
-		MainPanel.BackColor = FluentTheme.MicaBackground;
-		BottomPanel.BackColor = FluentTheme.SurfaceCard;
 
-		// Primary Action Button (SCAN) with Windows 11 Fluent Accent Blue
-		FluentTheme.StyleButton(ScanButton, isPrimary: true);
-		ScanButton.Text = "SCAN";
-
-		// Secondary Control Buttons in Fluent Dark Style
-		Button[] secondaryButtons = new Button[] { RefreshButton, LimiterButton, SnifferButton, OptionsButton, FormHelpButton, AboutButton };
-		foreach (Button btn in secondaryButtons)
+		if (HeaderPanel != null)
 		{
-			FluentTheme.StyleButton(btn, isPrimary: false);
+			HeaderPanel.BackColor = FluentTheme.HeaderSurface;
+			TitleLabel.ForeColor = FluentTheme.TextPrimary;
+			TitleLabel.Font = FluentTheme.TitleFont;
+			SubtitleLabel.ForeColor = FluentTheme.TextSecondary;
+			SubtitleLabel.Font = FluentTheme.SubtitleFont;
+			LogoBox.Image = FluentTheme.CreateShieldLogo(34);
+			AdapterInfoBadge.BackColor = FluentTheme.SurfaceCardLight;
+			AdapterInfoBadge.ForeColor = FluentTheme.StatusSky;
+			AdapterInfoBadge.Font = FluentTheme.BoldFont;
+			FluentTheme.ApplyRoundedCorners(AdapterInfoBadge, 10);
+			HeaderBottomLine.BackColor = FluentTheme.Divider;
 		}
 
+		if (ListWrapperPanel != null)
+		{
+			ListWrapperPanel.BackColor = FluentTheme.MicaBackground;
+			ListCardPanel.BackColor = FluentTheme.CardBorder;
+		}
+
+		BottomPanel.BackColor = FluentTheme.SurfaceCard;
+		if (RightStatusPanel != null)
+		{
+			RightStatusPanel.BackColor = FluentTheme.SurfaceCard;
+		}
+
+		// Primary Action Button (SCAN) with Windows 11 Fluent Accent Blue & crisp vector icon
+		FluentTheme.StyleButton(ScanButton, isPrimary: true, iconKind: "scan");
+		ScanButton.Text = "SCAN";
+
+		// Secondary Control Buttons with matching vector icons
+		FluentTheme.StyleButton(RefreshButton, isPrimary: false, iconKind: "refresh");
 		RefreshButton.Text = "REFRESH";
+		FluentTheme.StyleButton(LimiterButton, isPrimary: false, iconKind: "limiter");
 		LimiterButton.Text = "LIMITER";
+		FluentTheme.StyleButton(SnifferButton, isPrimary: false, iconKind: "sniffer");
 		SnifferButton.Text = "SNIFFER";
+		FluentTheme.StyleButton(OptionsButton, isPrimary: false, iconKind: "options");
 		OptionsButton.Text = "OPTIONS";
+		FluentTheme.StyleButton(FormHelpButton, isPrimary: false, iconKind: "help");
 		FormHelpButton.Text = "HELP";
+		FluentTheme.StyleButton(AboutButton, isPrimary: false, iconKind: "about");
 		AboutButton.Text = "ABOUT";
 
 		RedirectAllCheck.Text = "REDIRECT ALL";
-		RedirectAllCheck.Font = FluentTheme.RegularFont;
+		RedirectAllCheck.Font = FluentTheme.BoldFont;
 		RedirectAllCheck.ForeColor = FluentTheme.StatusWarning;
+		RedirectAllCheck.Cursor = Cursors.Hand;
 
 		BlockAllCheck.Text = "BLOCK ALL";
-		BlockAllCheck.Font = FluentTheme.RegularFont;
+		BlockAllCheck.Font = FluentTheme.BoldFont;
 		BlockAllCheck.ForeColor = FluentTheme.StatusBlocked;
+		BlockAllCheck.Cursor = Cursors.Hand;
 
 		label4.Text = "STATUS:";
 		label4.Font = FluentTheme.BoldFont;
@@ -420,20 +543,21 @@ public class Main : Form, IView
 
 		CurrentOperationStatusLabel.Text = "READY";
 		CurrentOperationStatusLabel.Font = FluentTheme.BoldFont;
-		CurrentOperationStatusLabel.ForeColor = FluentTheme.StatusSky;
+		CurrentOperationStatusLabel.ForeColor = FluentTheme.StatusOnline;
 
 		DeviceCountLabel.Text = "0 device(s) found";
 		DeviceCountLabel.Font = FluentTheme.RegularFont;
 		DeviceCountLabel.ForeColor = FluentTheme.TextPrimary;
 
 		Divider1.ForeColor = FluentTheme.Divider;
-		Divider2.ForeColor = FluentTheme.Divider;
-		Separator.BackColor = FluentTheme.AccentBlue;
-		Separator.Height = 2;
+		Separator.BackColor = FluentTheme.Divider;
+		Separator.Height = 1;
 
 		FluentTheme.StyleObjectListView(DeviceList, DarkHeaders);
 		FluentTheme.StyleContextMenu(DeviceMenu);
 		FluentTheme.StyleContextMenu(TrayMenu);
+		UpdateHeaderAdapterInfo();
+		AdjustColumnWidths();
 	}
 
 	private void ToggleDarkMode()
@@ -481,6 +605,8 @@ public class Main : Form, IView
 		NicSelection nicSelection = new NicSelection();
 		nicSelection.ShowDialog();
 		nicSelection.Dispose();
+		UpdateHeaderAdapterInfo();
+		AdjustColumnWidths();
 	}
 
 	private void Main_Load(object sender, EventArgs e)
@@ -502,6 +628,7 @@ public class Main : Form, IView
 		{
 		}
 		LoadSavedDeviceInfo();
+		AdjustColumnWidths();
 	}
 
 	public void Main_Resize(object sender, EventArgs e)
@@ -518,7 +645,9 @@ public class Main : Form, IView
 			{
 				ToastAPI.ShowPrompt(Resources.NotificationsPrompt, NotificationPurpose.NotificationsSuppression);
 			}
+			return;
 		}
+		AdjustColumnWidths();
 	}
 
 	private void Main_FormClosing(object sender, FormClosingEventArgs e)
@@ -922,10 +1051,9 @@ public class Main : Form, IView
 
 	private void ToolTip_Draw(object sender, DrawToolTipEventArgs e)
 	{
-		e.Graphics.FillRectangle(new SolidBrush(Color.FromArgb(51, 51, 51)), e.Bounds);
-		e.Graphics.DrawRectangle(new Pen(Color.FromArgb(204, 204, 204), 1f), new Rectangle(e.Bounds.X, e.Bounds.Y, e.Bounds.Width - 1, e.Bounds.Height - 1));
-		using Font font = new Font("Century Gothic", 10.5f);
-		e.Graphics.DrawString(e.ToolTipText, font, new SolidBrush(Color.FromArgb(204, 204, 204)), e.Bounds.X + 8, e.Bounds.Y + 7);
+		e.Graphics.FillRectangle(new SolidBrush(FluentTheme.SurfaceCardLight), e.Bounds);
+		e.Graphics.DrawRectangle(new Pen(FluentTheme.CardBorder, 1f), new Rectangle(e.Bounds.X, e.Bounds.Y, e.Bounds.Width - 1, e.Bounds.Height - 1));
+		e.Graphics.DrawString(e.ToolTipText, FluentTheme.RegularFont, new SolidBrush(FluentTheme.TextPrimary), e.Bounds.X + 8, e.Bounds.Y + 6);
 	}
 
 	private void ToolTip_Popup(object sender, PopupEventArgs e)
@@ -1114,21 +1242,32 @@ public class Main : Form, IView
 		this.olvColumn8 = new BrightIdeasSoftware.OLVColumn();
 		this.olvColumn7 = new BrightIdeasSoftware.OLVColumn();
 		this.BottomPanel = new System.Windows.Forms.Panel();
+		this.RightStatusPanel = new System.Windows.Forms.Panel();
 		this.Divider1 = new System.Windows.Forms.Label();
 		this.CurrentOperationStatusLabel = new System.Windows.Forms.Label();
 		this.label4 = new System.Windows.Forms.Label();
 		this.DeviceCountLabel = new System.Windows.Forms.Label();
 		this.OpIndicator = new System.Windows.Forms.PictureBox();
-		this.Divider2 = new System.Windows.Forms.Label();
-		this.MainPanel = new System.Windows.Forms.FlowLayoutPanel();
+		this.HeaderPanel = new System.Windows.Forms.Panel();
+		this.LogoBox = new System.Windows.Forms.PictureBox();
+		this.TitleLabel = new System.Windows.Forms.Label();
+		this.SubtitleLabel = new System.Windows.Forms.Label();
+		this.AdapterInfoBadge = new System.Windows.Forms.Label();
+		this.HeaderBottomLine = new System.Windows.Forms.Panel();
+		this.ListWrapperPanel = new System.Windows.Forms.Panel();
+		this.ListCardPanel = new System.Windows.Forms.Panel();
 		this.Separator = new System.Windows.Forms.Label();
 		this.DeviceMenu.SuspendLayout();
 		this.TrayMenu.SuspendLayout();
 		((System.ComponentModel.ISupportInitialize)this.LoadingIndicator).BeginInit();
 		((System.ComponentModel.ISupportInitialize)this.DeviceList).BeginInit();
 		this.BottomPanel.SuspendLayout();
+		this.RightStatusPanel.SuspendLayout();
 		((System.ComponentModel.ISupportInitialize)this.OpIndicator).BeginInit();
-		this.MainPanel.SuspendLayout();
+		this.HeaderPanel.SuspendLayout();
+		((System.ComponentModel.ISupportInitialize)this.LogoBox).BeginInit();
+		this.ListWrapperPanel.SuspendLayout();
+		this.ListCardPanel.SuspendLayout();
 		base.SuspendLayout();
 		this.DeviceMenu.ImageScalingSize = new System.Drawing.Size(20, 20);
 		this.DeviceMenu.Items.AddRange(new System.Windows.Forms.ToolStripItem[2] { this.SetName, this.ClearName });
@@ -1223,28 +1362,27 @@ public class Main : Form, IView
 		this.ScanButton.Font = new System.Drawing.Font("Century Gothic", 8.25f, System.Drawing.FontStyle.Regular, System.Drawing.GraphicsUnit.Point, 0);
 		this.ScanButton.ImageKey = "icons8-gps-signal-96.png";
 		this.ScanButton.ImageList = this.ButtonIcons;
-		this.ScanButton.Location = new System.Drawing.Point(5, 5);
+		this.ScanButton.Location = new System.Drawing.Point(14, 14);
 		this.ScanButton.Name = "ScanButton";
-		this.ScanButton.Size = new System.Drawing.Size(104, 50);
+		this.ScanButton.Size = new System.Drawing.Size(100, 38);
 		this.ScanButton.TabIndex = 2;
 		this.ScanButton.Text = "SCAN";
-		this.ScanButton.TextAlign = System.Drawing.ContentAlignment.MiddleRight;
+		this.ScanButton.TextAlign = System.Drawing.ContentAlignment.MiddleCenter;
 		this.ScanButton.TextImageRelation = System.Windows.Forms.TextImageRelation.ImageBeforeText;
-		this.Tooltip.SetToolTip(this.ScanButton, "Initiate a new device scan");
+		this.Tooltip.SetToolTip(this.ScanButton, "Initiate a fast network device scan");
 		this.ScanButton.UseVisualStyleBackColor = false;
 		this.ScanButton.Click += new System.EventHandler(this.ScanButton_Click);
 		this.RefreshButton.BackColor = System.Drawing.Color.White;
 		this.RefreshButton.BackgroundImageLayout = System.Windows.Forms.ImageLayout.None;
 		this.RefreshButton.FlatAppearance.BorderSize = 0;
 		this.RefreshButton.FlatStyle = System.Windows.Forms.FlatStyle.Flat;
-		this.RefreshButton.Font = new System.Drawing.Font("Century Gothic", 8.25f, System.Drawing.FontStyle.Regular, System.Drawing.GraphicsUnit.Point, 0);
-		this.RefreshButton.ImageKey = "color_restart.PNG";
-		this.RefreshButton.ImageList = this.ButtonIcons;
-		this.RefreshButton.Location = new System.Drawing.Point(109, 5);
+		this.RefreshButton.Font = new System.Drawing.Font("Segoe UI", 9f, System.Drawing.FontStyle.Regular, System.Drawing.GraphicsUnit.Point, 0);
+		this.RefreshButton.Location = new System.Drawing.Point(120, 14);
 		this.RefreshButton.Name = "RefreshButton";
-		this.RefreshButton.Size = new System.Drawing.Size(59, 50);
+		this.RefreshButton.Size = new System.Drawing.Size(96, 38);
 		this.RefreshButton.TabIndex = 29;
-		this.RefreshButton.TextAlign = System.Drawing.ContentAlignment.MiddleLeft;
+		this.RefreshButton.Text = "REFRESH";
+		this.RefreshButton.TextAlign = System.Drawing.ContentAlignment.MiddleCenter;
 		this.RefreshButton.TextImageRelation = System.Windows.Forms.TextImageRelation.ImageBeforeText;
 		this.Tooltip.SetToolTip(this.RefreshButton, "Refresh device status and network clients");
 		this.RefreshButton.UseVisualStyleBackColor = false;
@@ -1253,66 +1391,58 @@ public class Main : Form, IView
 		this.OptionsButton.BackgroundImageLayout = System.Windows.Forms.ImageLayout.None;
 		this.OptionsButton.FlatAppearance.BorderSize = 0;
 		this.OptionsButton.FlatStyle = System.Windows.Forms.FlatStyle.Flat;
-		this.OptionsButton.Font = new System.Drawing.Font("Century Gothic", 8.25f, System.Drawing.FontStyle.Regular, System.Drawing.GraphicsUnit.Point, 0);
-		this.OptionsButton.ImageKey = "color_gear.PNG";
-		this.OptionsButton.ImageList = this.ButtonIcons;
-		this.OptionsButton.Location = new System.Drawing.Point(376, 5);
+		this.OptionsButton.Font = new System.Drawing.Font("Segoe UI", 9f, System.Drawing.FontStyle.Regular, System.Drawing.GraphicsUnit.Point, 0);
+		this.OptionsButton.Location = new System.Drawing.Point(424, 14);
 		this.OptionsButton.Name = "OptionsButton";
-		this.OptionsButton.Size = new System.Drawing.Size(104, 50);
+		this.OptionsButton.Size = new System.Drawing.Size(96, 38);
 		this.OptionsButton.TabIndex = 30;
 		this.OptionsButton.Text = "OPTIONS";
-		this.OptionsButton.TextAlign = System.Drawing.ContentAlignment.MiddleRight;
+		this.OptionsButton.TextAlign = System.Drawing.ContentAlignment.MiddleCenter;
 		this.OptionsButton.TextImageRelation = System.Windows.Forms.TextImageRelation.ImageBeforeText;
-		this.Tooltip.SetToolTip(this.OptionsButton, "Change NetStalker settings");
+		this.Tooltip.SetToolTip(this.OptionsButton, "Change NetVanguard settings");
 		this.OptionsButton.UseVisualStyleBackColor = false;
 		this.OptionsButton.Click += new System.EventHandler(this.OptionsButton_Click);
 		this.FormHelpButton.BackColor = System.Drawing.Color.White;
 		this.FormHelpButton.BackgroundImageLayout = System.Windows.Forms.ImageLayout.None;
 		this.FormHelpButton.FlatAppearance.BorderSize = 0;
 		this.FormHelpButton.FlatStyle = System.Windows.Forms.FlatStyle.Flat;
-		this.FormHelpButton.Font = new System.Drawing.Font("Century Gothic", 8.25f, System.Drawing.FontStyle.Regular, System.Drawing.GraphicsUnit.Point, 0);
-		this.FormHelpButton.ImageKey = "color_help.PNG";
-		this.FormHelpButton.ImageList = this.ButtonIcons;
-		this.FormHelpButton.Location = new System.Drawing.Point(480, 5);
+		this.FormHelpButton.Font = new System.Drawing.Font("Segoe UI", 9f, System.Drawing.FontStyle.Regular, System.Drawing.GraphicsUnit.Point, 0);
+		this.FormHelpButton.Location = new System.Drawing.Point(526, 14);
 		this.FormHelpButton.Name = "FormHelpButton";
-		this.FormHelpButton.Size = new System.Drawing.Size(104, 50);
+		this.FormHelpButton.Size = new System.Drawing.Size(82, 38);
 		this.FormHelpButton.TabIndex = 31;
 		this.FormHelpButton.Text = "HELP";
-		this.FormHelpButton.TextAlign = System.Drawing.ContentAlignment.MiddleRight;
+		this.FormHelpButton.TextAlign = System.Drawing.ContentAlignment.MiddleCenter;
 		this.FormHelpButton.TextImageRelation = System.Windows.Forms.TextImageRelation.ImageBeforeText;
-		this.Tooltip.SetToolTip(this.FormHelpButton, "A simple guide on how to use this software properly\r\n");
+		this.Tooltip.SetToolTip(this.FormHelpButton, "A simple guide on how to use this software properly");
 		this.FormHelpButton.UseVisualStyleBackColor = false;
 		this.FormHelpButton.Click += new System.EventHandler(this.HelpButton_Click);
 		this.AboutButton.BackColor = System.Drawing.Color.White;
 		this.AboutButton.BackgroundImageLayout = System.Windows.Forms.ImageLayout.None;
 		this.AboutButton.FlatAppearance.BorderSize = 0;
 		this.AboutButton.FlatStyle = System.Windows.Forms.FlatStyle.Flat;
-		this.AboutButton.Font = new System.Drawing.Font("Century Gothic", 8.25f, System.Drawing.FontStyle.Regular, System.Drawing.GraphicsUnit.Point, 0);
-		this.AboutButton.ImageKey = "color_about.PNG";
-		this.AboutButton.ImageList = this.ButtonIcons;
-		this.AboutButton.Location = new System.Drawing.Point(584, 5);
+		this.AboutButton.Font = new System.Drawing.Font("Segoe UI", 9f, System.Drawing.FontStyle.Regular, System.Drawing.GraphicsUnit.Point, 0);
+		this.AboutButton.Location = new System.Drawing.Point(614, 14);
 		this.AboutButton.Name = "AboutButton";
-		this.AboutButton.Size = new System.Drawing.Size(104, 50);
+		this.AboutButton.Size = new System.Drawing.Size(86, 38);
 		this.AboutButton.TabIndex = 32;
 		this.AboutButton.Text = "ABOUT";
-		this.AboutButton.TextAlign = System.Drawing.ContentAlignment.MiddleRight;
+		this.AboutButton.TextAlign = System.Drawing.ContentAlignment.MiddleCenter;
 		this.AboutButton.TextImageRelation = System.Windows.Forms.TextImageRelation.ImageBeforeText;
-		this.Tooltip.SetToolTip(this.AboutButton, "About the developer");
+		this.Tooltip.SetToolTip(this.AboutButton, "About NetVanguard");
 		this.AboutButton.UseVisualStyleBackColor = false;
 		this.AboutButton.Click += new System.EventHandler(this.AboutButton_Click);
 		this.SnifferButton.BackColor = System.Drawing.Color.White;
 		this.SnifferButton.BackgroundImageLayout = System.Windows.Forms.ImageLayout.None;
 		this.SnifferButton.FlatAppearance.BorderSize = 0;
 		this.SnifferButton.FlatStyle = System.Windows.Forms.FlatStyle.Flat;
-		this.SnifferButton.Font = new System.Drawing.Font("Century Gothic", 8.25f, System.Drawing.FontStyle.Regular, System.Drawing.GraphicsUnit.Point, 0);
-		this.SnifferButton.ImageKey = "icons8-target-100.png";
-		this.SnifferButton.ImageList = this.ButtonIcons;
-		this.SnifferButton.Location = new System.Drawing.Point(272, 5);
+		this.SnifferButton.Font = new System.Drawing.Font("Segoe UI", 9f, System.Drawing.FontStyle.Regular, System.Drawing.GraphicsUnit.Point, 0);
+		this.SnifferButton.Location = new System.Drawing.Point(324, 14);
 		this.SnifferButton.Name = "SnifferButton";
-		this.SnifferButton.Size = new System.Drawing.Size(104, 50);
+		this.SnifferButton.Size = new System.Drawing.Size(94, 38);
 		this.SnifferButton.TabIndex = 36;
 		this.SnifferButton.Text = "SNIFFER";
-		this.SnifferButton.TextAlign = System.Drawing.ContentAlignment.MiddleRight;
+		this.SnifferButton.TextAlign = System.Drawing.ContentAlignment.MiddleCenter;
 		this.SnifferButton.TextImageRelation = System.Windows.Forms.TextImageRelation.ImageBeforeText;
 		this.Tooltip.SetToolTip(this.SnifferButton, "Start the Packet Sniffer");
 		this.SnifferButton.UseVisualStyleBackColor = false;
@@ -1321,17 +1451,15 @@ public class Main : Form, IView
 		this.LimiterButton.BackgroundImageLayout = System.Windows.Forms.ImageLayout.None;
 		this.LimiterButton.FlatAppearance.BorderSize = 0;
 		this.LimiterButton.FlatStyle = System.Windows.Forms.FlatStyle.Flat;
-		this.LimiterButton.Font = new System.Drawing.Font("Century Gothic", 8.25f, System.Drawing.FontStyle.Regular, System.Drawing.GraphicsUnit.Point, 0);
-		this.LimiterButton.ImageKey = "icons8-speed-96.png";
-		this.LimiterButton.ImageList = this.ButtonIcons;
-		this.LimiterButton.Location = new System.Drawing.Point(168, 5);
+		this.LimiterButton.Font = new System.Drawing.Font("Segoe UI", 9f, System.Drawing.FontStyle.Regular, System.Drawing.GraphicsUnit.Point, 0);
+		this.LimiterButton.Location = new System.Drawing.Point(222, 14);
 		this.LimiterButton.Name = "LimiterButton";
-		this.LimiterButton.Size = new System.Drawing.Size(104, 50);
+		this.LimiterButton.Size = new System.Drawing.Size(96, 38);
 		this.LimiterButton.TabIndex = 37;
 		this.LimiterButton.Text = "LIMITER";
-		this.LimiterButton.TextAlign = System.Drawing.ContentAlignment.MiddleRight;
+		this.LimiterButton.TextAlign = System.Drawing.ContentAlignment.MiddleCenter;
 		this.LimiterButton.TextImageRelation = System.Windows.Forms.TextImageRelation.ImageBeforeText;
-		this.Tooltip.SetToolTip(this.LimiterButton, "Start the Speed Limiter\r\n");
+		this.Tooltip.SetToolTip(this.LimiterButton, "Start the Speed Limiter");
 		this.LimiterButton.UseVisualStyleBackColor = false;
 		this.LimiterButton.Click += new System.EventHandler(this.LimiterButton_Click);
 		this.RedirectAllCheck.AutoCheck = false;
@@ -1370,19 +1498,19 @@ public class Main : Form, IView
 		this.DeviceList.Cursor = System.Windows.Forms.Cursors.Default;
 		this.DeviceList.EmptyListMsg = "Device list is empty";
 		this.DeviceList.EmptyListMsgFont = new System.Drawing.Font("Century Gothic", 12f, System.Drawing.FontStyle.Regular, System.Drawing.GraphicsUnit.Point, 0);
-		this.DeviceList.Font = new System.Drawing.Font("Century Gothic", 9f, System.Drawing.FontStyle.Regular, System.Drawing.GraphicsUnit.Point, 0);
+		this.DeviceList.Dock = System.Windows.Forms.DockStyle.Fill;
+		this.DeviceList.Font = new System.Drawing.Font("Segoe UI", 9f, System.Drawing.FontStyle.Regular, System.Drawing.GraphicsUnit.Point, 0);
 		this.DeviceList.ForeColor = System.Drawing.Color.FromArgb(204, 204, 204);
 		this.DeviceList.FullRowSelect = true;
 		this.DeviceList.GroupImageList = this.IconList;
-		this.DeviceList.HeaderFont = new System.Drawing.Font("Century Gothic", 9f, System.Drawing.FontStyle.Regular, System.Drawing.GraphicsUnit.Point, 0);
 		this.DeviceList.HeaderFormatStyle = this.DarkHeaders;
 		this.DeviceList.HideSelection = false;
-		this.DeviceList.Location = new System.Drawing.Point(2, 2);
-		this.DeviceList.Margin = new System.Windows.Forms.Padding(2);
+		this.DeviceList.Location = new System.Drawing.Point(1, 1);
+		this.DeviceList.Margin = new System.Windows.Forms.Padding(0);
 		this.DeviceList.MultiSelect = false;
 		this.DeviceList.Name = "DeviceList";
 		this.DeviceList.OverlayImage.Alignment = System.Drawing.ContentAlignment.MiddleCenter;
-		this.DeviceList.RowHeight = 30;
+		this.DeviceList.RowHeight = 36;
 		this.DeviceList.SelectAllOnControlA = false;
 		this.DeviceList.SelectColumnsMenuStaysOpen = false;
 		this.DeviceList.SelectColumnsOnRightClick = false;
@@ -1415,195 +1543,231 @@ public class Main : Form, IView
 		this.olvColumn1.Hideable = false;
 		this.olvColumn1.ImageAspectName = "Image";
 		this.olvColumn1.IsEditable = false;
-		this.olvColumn1.MaximumWidth = 165;
-		this.olvColumn1.MinimumWidth = 165;
-		this.olvColumn1.Text = "IP";
-		this.olvColumn1.Width = 165;
+		this.olvColumn1.MaximumWidth = 300;
+		this.olvColumn1.MinimumWidth = 125;
+		this.olvColumn1.Text = "IP Address";
+		this.olvColumn1.Width = 148;
 		this.olvColumn2.AspectName = "MAC";
 		this.olvColumn2.Groupable = false;
 		this.olvColumn2.HeaderTextAlign = System.Windows.Forms.HorizontalAlignment.Center;
 		this.olvColumn2.Hideable = false;
 		this.olvColumn2.IsEditable = false;
-		this.olvColumn2.MaximumWidth = 145;
-		this.olvColumn2.MinimumWidth = 145;
+		this.olvColumn2.MaximumWidth = 300;
+		this.olvColumn2.MinimumWidth = 130;
 		this.olvColumn2.Searchable = false;
-		this.olvColumn2.Text = "MAC";
+		this.olvColumn2.Text = "MAC Address";
 		this.olvColumn2.TextAlign = System.Windows.Forms.HorizontalAlignment.Center;
-		this.olvColumn2.Width = 145;
+		this.olvColumn2.Width = 146;
 		this.olvColumn3.AspectName = "DeviceName";
 		this.olvColumn3.Groupable = false;
 		this.olvColumn3.HeaderTextAlign = System.Windows.Forms.HorizontalAlignment.Center;
 		this.olvColumn3.Hideable = false;
 		this.olvColumn3.IsEditable = false;
-		this.olvColumn3.MaximumWidth = 250;
-		this.olvColumn3.MinimumWidth = 250;
+		this.olvColumn3.MaximumWidth = 1000;
+		this.olvColumn3.MinimumWidth = 140;
 		this.olvColumn3.Searchable = false;
 		this.olvColumn3.Text = "Device Name";
 		this.olvColumn3.TextAlign = System.Windows.Forms.HorizontalAlignment.Center;
-		this.olvColumn3.Width = 250;
+		this.olvColumn3.Width = 260;
 		this.olvColumn9.AspectName = "ManName";
 		this.olvColumn9.Groupable = false;
 		this.olvColumn9.HeaderTextAlign = System.Windows.Forms.HorizontalAlignment.Center;
 		this.olvColumn9.Hideable = false;
 		this.olvColumn9.IsEditable = false;
-		this.olvColumn9.MaximumWidth = 200;
-		this.olvColumn9.MinimumWidth = 200;
+		this.olvColumn9.MaximumWidth = 1000;
+		this.olvColumn9.MinimumWidth = 120;
 		this.olvColumn9.Searchable = false;
 		this.olvColumn9.Text = "Vendor";
 		this.olvColumn9.TextAlign = System.Windows.Forms.HorizontalAlignment.Center;
-		this.olvColumn9.Width = 200;
+		this.olvColumn9.Width = 220;
 		this.olvColumn4.AspectName = "DeviceStatus";
 		this.olvColumn4.Groupable = false;
 		this.olvColumn4.HeaderTextAlign = System.Windows.Forms.HorizontalAlignment.Center;
 		this.olvColumn4.Hideable = false;
 		this.olvColumn4.IsEditable = false;
-		this.olvColumn4.MaximumWidth = 118;
-		this.olvColumn4.MinimumWidth = 118;
+		this.olvColumn4.MaximumWidth = 200;
+		this.olvColumn4.MinimumWidth = 80;
 		this.olvColumn4.Searchable = false;
-		this.olvColumn4.Text = "Device Status";
+		this.olvColumn4.Text = "Status";
 		this.olvColumn4.TextAlign = System.Windows.Forms.HorizontalAlignment.Center;
-		this.olvColumn4.Width = 118;
+		this.olvColumn4.Width = 96;
 		this.olvColumn5.AspectName = "Redirected";
 		this.olvColumn5.CheckBoxes = true;
 		this.olvColumn5.Groupable = false;
 		this.olvColumn5.HeaderTextAlign = System.Windows.Forms.HorizontalAlignment.Center;
 		this.olvColumn5.Hideable = false;
-		this.olvColumn5.MaximumWidth = 80;
-		this.olvColumn5.MinimumWidth = 80;
+		this.olvColumn5.MaximumWidth = 150;
+		this.olvColumn5.MinimumWidth = 68;
 		this.olvColumn5.Searchable = false;
 		this.olvColumn5.Text = "Redirect";
 		this.olvColumn5.TextAlign = System.Windows.Forms.HorizontalAlignment.Center;
-		this.olvColumn5.Width = 80;
+		this.olvColumn5.Width = 76;
 		this.olvColumn6.AspectName = "Blocked";
 		this.olvColumn6.CheckBoxes = true;
 		this.olvColumn6.Groupable = false;
 		this.olvColumn6.HeaderTextAlign = System.Windows.Forms.HorizontalAlignment.Center;
 		this.olvColumn6.Hideable = false;
-		this.olvColumn6.MaximumWidth = 75;
-		this.olvColumn6.MinimumWidth = 75;
+		this.olvColumn6.MaximumWidth = 150;
+		this.olvColumn6.MinimumWidth = 60;
 		this.olvColumn6.Searchable = false;
 		this.olvColumn6.Text = "Block";
 		this.olvColumn6.TextAlign = System.Windows.Forms.HorizontalAlignment.Center;
-		this.olvColumn6.Width = 75;
+		this.olvColumn6.Width = 68;
 		this.olvColumn8.AspectName = "DownloadSpeed";
 		this.olvColumn8.Groupable = false;
 		this.olvColumn8.Hideable = false;
 		this.olvColumn8.IsEditable = false;
-		this.olvColumn8.MaximumWidth = 140;
-		this.olvColumn8.MinimumWidth = 140;
+		this.olvColumn8.MaximumWidth = 600;
+		this.olvColumn8.MinimumWidth = 95;
 		this.olvColumn8.Searchable = false;
 		this.olvColumn8.Text = "Download Cap";
 		this.olvColumn8.TextAlign = System.Windows.Forms.HorizontalAlignment.Center;
-		this.olvColumn8.Width = 140;
+		this.olvColumn8.Width = 148;
 		this.olvColumn7.AspectName = "UploadSpeed";
 		this.olvColumn7.Groupable = false;
 		this.olvColumn7.Hideable = false;
 		this.olvColumn7.IsEditable = false;
-		this.olvColumn7.MaximumWidth = 139;
-		this.olvColumn7.MinimumWidth = 139;
+		this.olvColumn7.MaximumWidth = 600;
+		this.olvColumn7.MinimumWidth = 95;
 		this.olvColumn7.Searchable = false;
 		this.olvColumn7.Text = "Upload Cap";
 		this.olvColumn7.TextAlign = System.Windows.Forms.HorizontalAlignment.Center;
-		this.olvColumn7.Width = 139;
-		this.BottomPanel.Anchor = System.Windows.Forms.AnchorStyles.Top | System.Windows.Forms.AnchorStyles.Left | System.Windows.Forms.AnchorStyles.Right;
-		this.BottomPanel.Controls.Add(this.RedirectAllCheck);
-		this.BottomPanel.Controls.Add(this.BlockAllCheck);
-		this.BottomPanel.Controls.Add(this.Divider1);
+		this.olvColumn7.Width = 148;
+
+		// Top Header Bar
+		this.HeaderPanel.Dock = System.Windows.Forms.DockStyle.Top;
+		this.HeaderPanel.Height = 58;
+		this.HeaderPanel.Name = "HeaderPanel";
+		this.HeaderPanel.Controls.Add(this.LogoBox);
+		this.HeaderPanel.Controls.Add(this.TitleLabel);
+		this.HeaderPanel.Controls.Add(this.SubtitleLabel);
+		this.HeaderPanel.Controls.Add(this.AdapterInfoBadge);
+		this.HeaderPanel.Controls.Add(this.HeaderBottomLine);
+		this.LogoBox.Location = new System.Drawing.Point(16, 12);
+		this.LogoBox.Name = "LogoBox";
+		this.LogoBox.Size = new System.Drawing.Size(34, 34);
+		this.LogoBox.SizeMode = System.Windows.Forms.PictureBoxSizeMode.Zoom;
+		this.LogoBox.TabStop = false;
+		this.TitleLabel.AutoSize = true;
+		this.TitleLabel.Location = new System.Drawing.Point(58, 9);
+		this.TitleLabel.Name = "TitleLabel";
+		this.TitleLabel.Text = "NetVanguard";
+		this.SubtitleLabel.AutoSize = true;
+		this.SubtitleLabel.Location = new System.Drawing.Point(59, 34);
+		this.SubtitleLabel.Name = "SubtitleLabel";
+		this.SubtitleLabel.Text = "Network Guardian & Bandwidth Controller";
+		this.AdapterInfoBadge.Anchor = System.Windows.Forms.AnchorStyles.Top | System.Windows.Forms.AnchorStyles.Right;
+		this.AdapterInfoBadge.Location = new System.Drawing.Point(886, 15);
+		this.AdapterInfoBadge.Name = "AdapterInfoBadge";
+		this.AdapterInfoBadge.Size = new System.Drawing.Size(420, 28);
+		this.AdapterInfoBadge.TextAlign = System.Drawing.ContentAlignment.MiddleCenter;
+		this.AdapterInfoBadge.Text = "  Initializing Adapter...  ";
+		this.HeaderBottomLine.Dock = System.Windows.Forms.DockStyle.Bottom;
+		this.HeaderBottomLine.Height = 1;
+		this.HeaderBottomLine.Name = "HeaderBottomLine";
+
+		// Center DataGrid Card
+		this.ListWrapperPanel.Dock = System.Windows.Forms.DockStyle.Fill;
+		this.ListWrapperPanel.Name = "ListWrapperPanel";
+		this.ListWrapperPanel.Padding = new System.Windows.Forms.Padding(14, 12, 14, 12);
+		this.ListWrapperPanel.Controls.Add(this.ListCardPanel);
+		this.ListCardPanel.Dock = System.Windows.Forms.DockStyle.Fill;
+		this.ListCardPanel.Name = "ListCardPanel";
+		this.ListCardPanel.Padding = new System.Windows.Forms.Padding(1);
+		this.ListCardPanel.Controls.Add(this.DeviceList);
+
+		// Bottom Action & Status Dock
+		this.BottomPanel.Dock = System.Windows.Forms.DockStyle.Bottom;
+		this.BottomPanel.Height = 68;
+		this.BottomPanel.Name = "BottomPanel";
+		this.BottomPanel.TabIndex = 0;
+		this.BottomPanel.Controls.Add(this.Separator);
+		this.BottomPanel.Controls.Add(this.ScanButton);
+		this.BottomPanel.Controls.Add(this.RefreshButton);
 		this.BottomPanel.Controls.Add(this.LimiterButton);
 		this.BottomPanel.Controls.Add(this.SnifferButton);
-		this.BottomPanel.Controls.Add(this.CurrentOperationStatusLabel);
-		this.BottomPanel.Controls.Add(this.label4);
-		this.BottomPanel.Controls.Add(this.DeviceCountLabel);
-		this.BottomPanel.Controls.Add(this.AboutButton);
-		this.BottomPanel.Controls.Add(this.FormHelpButton);
 		this.BottomPanel.Controls.Add(this.OptionsButton);
-		this.BottomPanel.Controls.Add(this.RefreshButton);
-		this.BottomPanel.Controls.Add(this.ScanButton);
-		this.BottomPanel.Controls.Add(this.LoadingIndicator);
-		this.BottomPanel.Controls.Add(this.OpIndicator);
-		this.BottomPanel.Controls.Add(this.Divider2);
-		this.BottomPanel.Location = new System.Drawing.Point(2, 469);
-		this.BottomPanel.Margin = new System.Windows.Forms.Padding(2);
-		this.BottomPanel.Name = "BottomPanel";
-		this.BottomPanel.Size = new System.Drawing.Size(1312, 59);
-		this.BottomPanel.TabIndex = 0;
-		this.Divider1.Anchor = System.Windows.Forms.AnchorStyles.Bottom | System.Windows.Forms.AnchorStyles.Right;
-		this.Divider1.Font = new System.Drawing.Font("Microsoft Sans Serif", 24f, System.Drawing.FontStyle.Regular, System.Drawing.GraphicsUnit.Point, 0);
-		this.Divider1.ForeColor = System.Drawing.SystemColors.ControlDark;
-		this.Divider1.Location = new System.Drawing.Point(932, 9);
-		this.Divider1.Margin = new System.Windows.Forms.Padding(2, 0, 2, 0);
+		this.BottomPanel.Controls.Add(this.FormHelpButton);
+		this.BottomPanel.Controls.Add(this.AboutButton);
+		this.BottomPanel.Controls.Add(this.RightStatusPanel);
+
+		this.Separator.Dock = System.Windows.Forms.DockStyle.Top;
+		this.Separator.Height = 1;
+		this.Separator.Name = "Separator";
+
+		this.RightStatusPanel.Dock = System.Windows.Forms.DockStyle.Right;
+		this.RightStatusPanel.Width = 420;
+		this.RightStatusPanel.Name = "RightStatusPanel";
+		this.RightStatusPanel.Controls.Add(this.BlockAllCheck);
+		this.RightStatusPanel.Controls.Add(this.RedirectAllCheck);
+		this.RightStatusPanel.Controls.Add(this.LoadingIndicator);
+		this.RightStatusPanel.Controls.Add(this.Divider1);
+		this.RightStatusPanel.Controls.Add(this.label4);
+		this.RightStatusPanel.Controls.Add(this.CurrentOperationStatusLabel);
+		this.RightStatusPanel.Controls.Add(this.DeviceCountLabel);
+		this.RightStatusPanel.Controls.Add(this.OpIndicator);
+
+		this.BlockAllCheck.Anchor = System.Windows.Forms.AnchorStyles.Top | System.Windows.Forms.AnchorStyles.Left;
+		this.BlockAllCheck.Location = new System.Drawing.Point(8, 12);
+		this.RedirectAllCheck.Anchor = System.Windows.Forms.AnchorStyles.Top | System.Windows.Forms.AnchorStyles.Left;
+		this.RedirectAllCheck.Location = new System.Drawing.Point(8, 36);
+		this.LoadingIndicator.Anchor = System.Windows.Forms.AnchorStyles.Top | System.Windows.Forms.AnchorStyles.Left;
+		this.LoadingIndicator.Location = new System.Drawing.Point(124, 22);
+		this.LoadingIndicator.Size = new System.Drawing.Size(22, 22);
+
+		this.Divider1.Anchor = System.Windows.Forms.AnchorStyles.Top | System.Windows.Forms.AnchorStyles.Left;
+		this.Divider1.Font = new System.Drawing.Font("Segoe UI", 18f, System.Drawing.FontStyle.Regular, System.Drawing.GraphicsUnit.Point, 0);
+		this.Divider1.Location = new System.Drawing.Point(150, 14);
 		this.Divider1.Name = "Divider1";
-		this.Divider1.Size = new System.Drawing.Size(24, 39);
+		this.Divider1.Size = new System.Drawing.Size(14, 38);
 		this.Divider1.TabIndex = 38;
 		this.Divider1.Text = "|";
-		this.Divider1.TextAlign = System.Drawing.ContentAlignment.TopCenter;
-		this.CurrentOperationStatusLabel.AutoSize = true;
-		this.CurrentOperationStatusLabel.Font = new System.Drawing.Font("Century Gothic", 9f, System.Drawing.FontStyle.Regular, System.Drawing.GraphicsUnit.Point, 0);
-		this.CurrentOperationStatusLabel.Location = new System.Drawing.Point(1205, 20);
-		this.CurrentOperationStatusLabel.Name = "CurrentOperationStatusLabel";
-		this.CurrentOperationStatusLabel.Size = new System.Drawing.Size(55, 20);
-		this.CurrentOperationStatusLabel.TabIndex = 35;
-		this.CurrentOperationStatusLabel.Text = "READY";
+		this.Divider1.TextAlign = System.Drawing.ContentAlignment.MiddleCenter;
+
 		this.label4.AutoSize = true;
-		this.label4.Font = new System.Drawing.Font("Century Gothic", 9f, System.Drawing.FontStyle.Regular, System.Drawing.GraphicsUnit.Point, 0);
-		this.label4.Location = new System.Drawing.Point(961, 20);
+		this.label4.Location = new System.Drawing.Point(168, 13);
 		this.label4.Name = "label4";
-		this.label4.Size = new System.Drawing.Size(59, 20);
 		this.label4.TabIndex = 34;
 		this.label4.Text = "STATUS:";
+
+		this.CurrentOperationStatusLabel.AutoSize = true;
+		this.CurrentOperationStatusLabel.Location = new System.Drawing.Point(226, 13);
+		this.CurrentOperationStatusLabel.Name = "CurrentOperationStatusLabel";
+		this.CurrentOperationStatusLabel.TabIndex = 35;
+		this.CurrentOperationStatusLabel.Text = "READY";
+
 		this.DeviceCountLabel.AutoSize = true;
-		this.DeviceCountLabel.Font = new System.Drawing.Font("Century Gothic", 9f, System.Drawing.FontStyle.Regular, System.Drawing.GraphicsUnit.Point, 0);
-		this.DeviceCountLabel.Location = new System.Drawing.Point(1026, 20);
+		this.DeviceCountLabel.Location = new System.Drawing.Point(168, 36);
 		this.DeviceCountLabel.Name = "DeviceCountLabel";
-		this.DeviceCountLabel.Size = new System.Drawing.Size(40, 20);
 		this.DeviceCountLabel.TabIndex = 33;
-		this.DeviceCountLabel.Text = "IDLE";
-		this.OpIndicator.Anchor = System.Windows.Forms.AnchorStyles.Bottom | System.Windows.Forms.AnchorStyles.Right;
+		this.DeviceCountLabel.Text = "0 device(s) found";
+
+		this.OpIndicator.Anchor = System.Windows.Forms.AnchorStyles.Top | System.Windows.Forms.AnchorStyles.Right;
 		this.OpIndicator.Image = NetStalker.Properties.Resources.color_ok;
-		this.OpIndicator.Location = new System.Drawing.Point(1274, 15);
-		this.OpIndicator.Margin = new System.Windows.Forms.Padding(2);
+		this.OpIndicator.Location = new System.Drawing.Point(380, 21);
 		this.OpIndicator.Name = "OpIndicator";
-		this.OpIndicator.Size = new System.Drawing.Size(30, 30);
+		this.OpIndicator.Size = new System.Drawing.Size(26, 26);
 		this.OpIndicator.SizeMode = System.Windows.Forms.PictureBoxSizeMode.StretchImage;
 		this.OpIndicator.TabIndex = 7;
 		this.OpIndicator.TabStop = false;
-		this.Divider2.Anchor = System.Windows.Forms.AnchorStyles.Bottom | System.Windows.Forms.AnchorStyles.Right;
-		this.Divider2.Font = new System.Drawing.Font("Microsoft Sans Serif", 24f, System.Drawing.FontStyle.Regular, System.Drawing.GraphicsUnit.Point, 0);
-		this.Divider2.ForeColor = System.Drawing.SystemColors.ControlDark;
-		this.Divider2.Location = new System.Drawing.Point(1186, 9);
-		this.Divider2.Margin = new System.Windows.Forms.Padding(2, 0, 2, 0);
-		this.Divider2.Name = "Divider2";
-		this.Divider2.Size = new System.Drawing.Size(24, 39);
-		this.Divider2.TabIndex = 8;
-		this.Divider2.Text = "|";
-		this.Divider2.TextAlign = System.Drawing.ContentAlignment.TopCenter;
-		this.MainPanel.Anchor = System.Windows.Forms.AnchorStyles.Top | System.Windows.Forms.AnchorStyles.Left | System.Windows.Forms.AnchorStyles.Right;
-		this.MainPanel.Controls.Add(this.DeviceList);
-		this.MainPanel.Controls.Add(this.Separator);
-		this.MainPanel.Controls.Add(this.BottomPanel);
-		this.MainPanel.FlowDirection = System.Windows.Forms.FlowDirection.TopDown;
-		this.MainPanel.Location = new System.Drawing.Point(0, 0);
-		this.MainPanel.Name = "MainPanel";
-		this.MainPanel.Size = new System.Drawing.Size(1314, 531);
-		this.MainPanel.TabIndex = 2;
-		this.Separator.BackColor = System.Drawing.Color.DimGray;
-		this.Separator.Location = new System.Drawing.Point(3, 465);
-		this.Separator.Name = "Separator";
-		this.Separator.Size = new System.Drawing.Size(1309, 2);
-		this.Separator.TabIndex = 1;
+
 		base.AutoScaleDimensions = new System.Drawing.SizeF(8f, 17f);
 		base.AutoScaleMode = System.Windows.Forms.AutoScaleMode.Font;
-		this.BackColor = System.Drawing.Color.White;
-		base.ClientSize = new System.Drawing.Size(1314, 531);
-		base.Controls.Add(this.MainPanel);
-		this.Font = new System.Drawing.Font("Century Gothic", 7.8f, System.Drawing.FontStyle.Regular, System.Drawing.GraphicsUnit.Point, 0);
-		base.FormBorderStyle = System.Windows.Forms.FormBorderStyle.FixedDialog;
+		this.BackColor = FluentTheme.MicaBackground;
+		base.ClientSize = new System.Drawing.Size(1320, 640);
+		this.MinimumSize = new System.Drawing.Size(1160, 560);
+		base.Controls.Add(this.ListWrapperPanel);
+		base.Controls.Add(this.BottomPanel);
+		base.Controls.Add(this.HeaderPanel);
+		this.Font = new System.Drawing.Font("Segoe UI", 9f, System.Drawing.FontStyle.Regular, System.Drawing.GraphicsUnit.Point, 0);
+		base.FormBorderStyle = System.Windows.Forms.FormBorderStyle.Sizable;
 		FluentTheme.SafeApplyIcon(this, null);
 		base.Margin = new System.Windows.Forms.Padding(2);
-		base.MaximizeBox = false;
+		base.MaximizeBox = true;
+		base.MinimizeBox = true;
 		base.Name = "Main";
 		base.StartPosition = System.Windows.Forms.FormStartPosition.CenterScreen;
-		this.Text = "NetStalker";
+		this.Text = "NetVanguard";
 		base.FormClosing += new System.Windows.Forms.FormClosingEventHandler(this.Main_FormClosing);
 		base.Load += new System.EventHandler(this.Main_Load);
 		base.Shown += new System.EventHandler(this.Main_Shown);
@@ -1612,10 +1776,18 @@ public class Main : Form, IView
 		this.TrayMenu.ResumeLayout(false);
 		((System.ComponentModel.ISupportInitialize)this.LoadingIndicator).EndInit();
 		((System.ComponentModel.ISupportInitialize)this.DeviceList).EndInit();
+		this.HeaderPanel.ResumeLayout(false);
+		this.HeaderPanel.PerformLayout();
+		((System.ComponentModel.ISupportInitialize)this.LogoBox).EndInit();
+		this.ListWrapperPanel.ResumeLayout(false);
+		this.ListCardPanel.ResumeLayout(false);
 		this.BottomPanel.ResumeLayout(false);
-		this.BottomPanel.PerformLayout();
+		this.RightStatusPanel.ResumeLayout(false);
+		this.RightStatusPanel.PerformLayout();
 		((System.ComponentModel.ISupportInitialize)this.OpIndicator).EndInit();
-		this.MainPanel.ResumeLayout(false);
 		base.ResumeLayout(false);
+		this.HeaderPanel.SendToBack();
+		this.BottomPanel.SendToBack();
+		this.ListWrapperPanel.BringToFront();
 	}
 }

@@ -350,50 +350,47 @@ public class Sniffer : Form
 		while (SnifferActive);
 	}
 
-	private void Sniffer_Load(object sender, EventArgs e)
+	private void AdjustSnifferLayout()
 	{
-		FluentTheme.EnableImmersiveDarkMode(Handle);
-		BackColor = FluentTheme.MicaBackground;
-		ForeColor = FluentTheme.TextPrimary;
-
-		FluentTheme.StyleObjectListView(PacketListView, DarkHeaders);
-		if (ListOverlay != null)
+		if (PacketListView == null || PacketListView.IsDisposed || PacketListView.ClientSize.Width <= 200)
 		{
-			ListOverlay.BackColor = FluentTheme.ListBackground;
-			ListOverlay.TextColor = FluentTheme.TextSecondary;
-			ListOverlay.Font = new Font("Segoe UI Semibold", 14f, FontStyle.Bold);
+			return;
 		}
+		int flex = Math.Max(300, PacketListView.ClientSize.Width - 150 - 150 - 95 - 95 - 95 - 6);
+		olvColumn1.Width = 150;
+		olvColumn2.Width = 150;
+		olvColumn3.Width = flex;
+		olvColumn7.Width = 95;
+		olvColumn4.Width = 95;
+		olvColumn8.Width = 95;
+	}
 
-
-		foreach (Control control in Controls)
+	private void StyleSnifferRecursive(Control container)
+	{
+		foreach (Control control in container.Controls)
 		{
 			if (control is Panel panel)
 			{
-				panel.BackColor = FluentTheme.SurfaceCard;
+				panel.BackColor = (panel == MainFlowPanel) ? FluentTheme.MicaBackground : FluentTheme.SurfaceCard;
 				panel.ForeColor = FluentTheme.TextPrimary;
-				foreach (Control child in panel.Controls)
-				{
-					if (child is Button btn)
-					{
-						FluentTheme.StyleButton(btn, isPrimary: false);
-					}
-					else if (child is TextBox tb)
-					{
-						tb.BackColor = FluentTheme.InputBackground;
-						tb.ForeColor = FluentTheme.InputForeground;
-						tb.BorderStyle = BorderStyle.FixedSingle;
-						tb.Font = FluentTheme.RegularFont;
-					}
-					else if (child is Label lbl)
-					{
-						lbl.ForeColor = FluentTheme.TextPrimary;
-						lbl.Font = FluentTheme.BoldFont;
-					}
-				}
+				StyleSnifferRecursive(panel);
 			}
 			else if (control is Button btn)
 			{
-				FluentTheme.StyleButton(btn, isPrimary: false);
+				string icon = null;
+				bool isPrimary = false;
+				if (btn == StartButton) { icon = "play"; isPrimary = true; }
+				else if (btn == ClearButton) { icon = "clear"; }
+				else if (btn == ExportButton) { icon = "save"; }
+				else if (btn == OptionsButton) { icon = "options"; }
+				else if (btn == FormHelpButton) { icon = "help"; }
+				else if (btn == StopButton) { icon = "stop"; }
+				else if (btn == ExtendBtn) { icon = "expand"; }
+				else if (btn == SaveBtn) { icon = "save"; }
+				else if (btn == ClearPacketBtn) { icon = "clear"; }
+				else if (btn == FontBtn) { btn.Text = "A+"; }
+
+				FluentTheme.StyleButton(btn, isPrimary: isPrimary, iconKind: icon);
 			}
 			else if (control is TextBox tb)
 			{
@@ -402,7 +399,90 @@ public class Sniffer : Form
 				tb.BorderStyle = BorderStyle.FixedSingle;
 				tb.Font = FluentTheme.RegularFont;
 			}
+			else if (control is Label lbl)
+			{
+				lbl.ForeColor = FluentTheme.TextPrimary;
+				lbl.Font = FluentTheme.BoldFont;
+			}
 		}
+	}
+
+	private void Sniffer_Load(object sender, EventArgs e)
+	{
+		FluentTheme.EnableImmersiveDarkMode(Handle);
+		BackColor = FluentTheme.MicaBackground;
+		ForeColor = FluentTheme.TextPrimary;
+		DoubleBuffered = true;
+
+		// Replace rigid FlowLayoutPanel sizing with responsive Dock layout so resizing/maximizing works smoothly
+		if (MainFlowPanel != null && PacketListView.Parent == MainFlowPanel)
+		{
+			Controls.Remove(MainFlowPanel);
+			Padding = new Padding(10);
+			BottomPanel.Dock = DockStyle.Bottom;
+			BottomPanel.Height = 196;
+			ButtonsPanel.Dock = DockStyle.Right;
+			ButtonsPanel.Width = 148;
+			PacketListView.Dock = DockStyle.Fill;
+			Controls.Add(PacketListView);
+			Controls.Add(ButtonsPanel);
+			Controls.Add(BottomPanel);
+			ButtonsPanel.SendToBack();
+			BottomPanel.SendToBack();
+			PacketListView.BringToFront();
+
+			// Clean layout inside BottomPanel: PacketBox fills left, tool strip + StatusBox dock right
+			Panel toolStrip = new Panel { Dock = DockStyle.Right, Width = 54, BackColor = FluentTheme.SurfaceCard };
+			ExtendBtn.Parent = toolStrip;
+			SaveBtn.Parent = toolStrip;
+			FontBtn.Parent = toolStrip;
+			ClearPacketBtn.Parent = toolStrip;
+			ExtendBtn.Location = new Point(4, 6);
+			SaveBtn.Location = new Point(4, 52);
+			FontBtn.Location = new Point(4, 98);
+			ClearPacketBtn.Location = new Point(4, 144);
+			StatusBox.Dock = DockStyle.Right;
+			StatusBox.Width = 340;
+			PacketBox.Dock = DockStyle.Fill;
+			BottomPanel.Controls.Clear();
+			BottomPanel.Controls.Add(PacketBox);
+			BottomPanel.Controls.Add(toolStrip);
+			BottomPanel.Controls.Add(StatusBox);
+			StatusBox.SendToBack();
+			toolStrip.SendToBack();
+			PacketBox.BringToFront();
+
+			// Center buttons neatly inside ButtonsPanel
+			Button[] sideButtons = new Button[] { StartButton, ClearButton, ExportButton, OptionsButton, FormHelpButton, StopButton };
+			int y = 8;
+			foreach (Button b in sideButtons)
+			{
+				b.Location = new Point(14, y);
+				b.Size = new Size(120, 44);
+				y += 52;
+			}
+
+			// Unlock column maximum widths so PacketListView scales cleanly
+			olvColumn1.MinimumWidth = 120; olvColumn1.MaximumWidth = 400;
+			olvColumn2.MinimumWidth = 120; olvColumn2.MaximumWidth = 400;
+			olvColumn3.MinimumWidth = 180; olvColumn3.MaximumWidth = 1200;
+			olvColumn7.MinimumWidth = 80; olvColumn7.MaximumWidth = 200;
+			olvColumn4.MinimumWidth = 80; olvColumn4.MaximumWidth = 200;
+			olvColumn8.MinimumWidth = 80; olvColumn8.MaximumWidth = 200;
+			Resize += (_, _) => AdjustSnifferLayout();
+		}
+
+		FluentTheme.InitImageList(ButtonIcons);
+		FluentTheme.StyleObjectListView(PacketListView, DarkHeaders);
+		if (ListOverlay != null)
+		{
+			ListOverlay.BackColor = FluentTheme.ListBackground;
+			ListOverlay.TextColor = FluentTheme.TextSecondary;
+			ListOverlay.Font = new Font("Segoe UI Semibold", 13.5f, FontStyle.Bold);
+		}
+
+		StyleSnifferRecursive(this);
+		AdjustSnifferLayout();
 
 		TextBox statusBox = StatusBox;
 		statusBox.Text = statusBox.Text + "Targeting: " + Device.IP.ToString() + Environment.NewLine;
@@ -590,8 +670,8 @@ public class Sniffer : Form
 		if (ViewerExtended)
 		{
 			PacketBox.Parent = BottomPanel;
-			PacketBox.Dock = DockStyle.Left;
-			PacketBox.SendToBack();
+			PacketBox.Dock = DockStyle.Fill;
+			PacketBox.BringToFront();
 			ViewerExtended = false;
 		}
 		else
@@ -1103,11 +1183,12 @@ public class Sniffer : Form
 		base.ClientSize = new System.Drawing.Size(1238, 696);
 		base.Controls.Add(this.MainFlowPanel);
 		this.Font = new System.Drawing.Font("Century Gothic", 7.8f, System.Drawing.FontStyle.Regular, System.Drawing.GraphicsUnit.Point, 0);
-		base.FormBorderStyle = System.Windows.Forms.FormBorderStyle.FixedDialog;
+		this.MinimumSize = new System.Drawing.Size(960, 560);
+		base.FormBorderStyle = System.Windows.Forms.FormBorderStyle.Sizable;
 		FluentTheme.SafeApplyIcon(this);
 		base.Margin = new System.Windows.Forms.Padding(4);
-		base.MaximizeBox = false;
-		base.MinimizeBox = false;
+		base.MaximizeBox = true;
+		base.MinimizeBox = true;
 		base.Name = "Sniffer";
 		base.ShowIcon = false;
 		base.ShowInTaskbar = false;

@@ -25,10 +25,7 @@ public class LicenseAgreement : Form
 
 	protected override void OnHandleCreated(EventArgs e)
 	{
-		if (Settings.Default.DarkMode && NativeMethods.DwmSetWindowAttribute(Handle, 19, new int[1] { 1 }, 4) != 0)
-		{
-			NativeMethods.DwmSetWindowAttribute(Handle, 20, new int[1] { 1 }, 4);
-		}
+		FluentTheme.EnableImmersiveDarkMode(Handle);
 	}
 
 	public LicenseAgreement()
@@ -38,16 +35,19 @@ public class LicenseAgreement : Form
 
 	private void LicenseAgreement_Load(object sender, EventArgs e)
 	{
-		if (Settings.Default.DarkMode)
-		{
-			BackColor = Color.FromArgb(51, 51, 51);
-			ForeColor = Color.White;
-			foreach (Control control in Controls)
-			{
-				control.BackColor = Color.FromArgb(51, 51, 51);
-				control.ForeColor = Color.White;
-			}
-		}
+		FluentTheme.EnableImmersiveDarkMode(Handle);
+		BackColor = FluentTheme.MicaBackground;
+		ForeColor = FluentTheme.TextPrimary;
+		label1.ForeColor = FluentTheme.TextSecondary;
+		label1.Font = FluentTheme.RegularFont;
+		label2.ForeColor = FluentTheme.TextPrimary;
+		label2.Font = FluentTheme.BoldFont;
+		AgreementBox.BackColor = FluentTheme.InputBackground;
+		AgreementBox.ForeColor = FluentTheme.InputForeground;
+		AgreementBox.BorderStyle = BorderStyle.FixedSingle;
+		AgreementBox.Font = FluentTheme.RegularFont;
+		FluentTheme.StyleButton(AcceptAGButton, isPrimary: true);
+		FluentTheme.StyleButton(RejectButton, isPrimary: false);
 		AgreementBox.Text = Resources.Agreement;
 	}
 
