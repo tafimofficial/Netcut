@@ -20,4 +20,6 @@ public interface IView
 	Button SnifferToggle { get; }
 
 	Button LimiterToggle { get; }
+
+	Button ScanToggle { get; }
 }

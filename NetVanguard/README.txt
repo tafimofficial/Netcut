@@ -41,7 +41,7 @@ Step 3:
 A network adapter selection dialog will appear. Choose your active card (e.g., Wi-Fi or Ethernet) and click "SELECT".
 
 Step 4:
-Click the "SCAN" button at the bottom. NetVanguard will probe the local network and display all connected devices.
+Click the "SCAN" button at the bottom. NetVanguard will perform a fast ARP discovery scan (1.2-2.5 seconds) and display all connected devices.
 
 
 ------------------------------------------------------------------------
@@ -71,6 +71,5 @@ Click the "SCAN" button at the bottom. NetVanguard will probe the local network 
 
 
 ------------------------------------------------------------------------
-Presented by: Hamzi Alsheikh & NetVanguard Student Team
 Compatible with: Windows 10 / Windows 11 (x86 & x64)
 ========================================================================

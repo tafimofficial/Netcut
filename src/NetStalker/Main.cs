@@ -146,6 +146,8 @@ public class Main : Form, IView
 
 	public Button LimiterToggle => LimiterButton;
 
+	public Button ScanToggle => ScanButton;
+
 	protected override void OnHandleCreated(EventArgs e)
 	{
 		FluentTheme.EnableImmersiveDarkMode(Handle);
@@ -253,52 +255,39 @@ public class Main : Form, IView
 
 	private void AliveTimerOnTick(object sender, EventArgs e)
 	{
-		if (Settings.Default.NetSize == 1)
+		if (Devices == null || Scanner.ClientList == null)
 		{
-			foreach (KeyValuePair<IPAddress, Device> device in Devices)
+			return;
+		}
+		long timeoutTicks = Settings.Default.NetSize switch
+		{
+			1 => 900000000L,
+			2 => 1200000000L,
+			3 => 6000000000L,
+			_ => 0L
+		};
+		if (timeoutTicks == 0L)
+		{
+			return;
+		}
+		foreach (KeyValuePair<IPAddress, Device> device in Devices)
+		{
+			if (!device.Value.IsGateway && !device.Value.IsLocalDevice && DateTime.Now.Ticks - device.Value.TimeSinceLastArp.Ticks > timeoutTicks && Devices.TryRemove(device.Key, out var value))
 			{
-				if (!device.Value.IsGateway && !device.Value.IsLocalDevice && DateTime.Now.Ticks - device.Value.TimeSinceLastArp.Ticks > 900000000 && Devices.TryRemove(device.Key, out var value))
+				int remainingCount;
+				lock (Scanner.ClientLock)
 				{
 					Scanner.ClientList.Remove(value.IP);
-					value.Blocked = false;
-					value.Redirected = false;
-					value.Limited = false;
-					DeviceList.RemoveObject(value);
-					DeviceCountLabel.Text = Scanner.ClientList.Count + " device(s) found";
+					remainingCount = Scanner.ClientList.Count;
 				}
-			}
-			return;
-		}
-		if (Settings.Default.NetSize == 2)
-		{
-			foreach (KeyValuePair<IPAddress, Device> device2 in Devices)
-			{
-				if (!device2.Value.IsGateway && !device2.Value.IsLocalDevice && DateTime.Now.Ticks - device2.Value.TimeSinceLastArp.Ticks > 1200000000 && Devices.TryRemove(device2.Key, out var value2))
+				value.Blocked = false;
+				value.Redirected = false;
+				value.Limited = false;
+				DeviceList.RemoveObject(value);
+				if (!OperationIsInProgress)
 				{
-					Scanner.ClientList.Remove(value2.IP);
-					value2.Blocked = false;
-					value2.Redirected = false;
-					value2.Limited = false;
-					DeviceList.RemoveObject(value2);
-					DeviceCountLabel.Text = Scanner.ClientList.Count + " device(s) found";
+					DeviceCountLabel.Text = remainingCount + " device(s) found";
 				}
-			}
-			return;
-		}
-		if (Settings.Default.NetSize != 3)
-		{
-			return;
-		}
-		foreach (KeyValuePair<IPAddress, Device> device3 in Devices)
-		{
-			if (!device3.Value.IsGateway && !device3.Value.IsLocalDevice && DateTime.Now.Ticks - device3.Value.TimeSinceLastArp.Ticks > 6000000000L && Devices.TryRemove(device3.Key, out var value3))
-			{
-				Scanner.ClientList.Remove(value3.IP);
-				value3.Blocked = false;
-				value3.Redirected = false;
-				value3.Limited = false;
-				DeviceList.RemoveObject(value3);
-				DeviceCountLabel.Text = Scanner.ClientList.Count + " device(s) found";
 			}
 		}
 	}
@@ -616,12 +605,15 @@ public class Main : Form, IView
 			}
 			RefreshButton.Enabled = false;
 			await Scanner.ProbeDevices();
-			RefreshButton.Enabled = true;
 		}
 		catch (Exception ex)
 		{
 			using MessageBoxForm messageBoxForm = new MessageBoxForm("Error", ex.Message, MessageBoxIcon.Hand, MessageBoxButtons.OK);
 			messageBoxForm.ShowDialog();
+		}
+		finally
+		{
+			RefreshButton.Enabled = true;
 		}
 	}
 

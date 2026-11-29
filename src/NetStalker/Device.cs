@@ -35,7 +35,7 @@ public class Device
 	{
 		get
 		{
-			if (IP.Equals(AppConfiguration.LocalIp))
+			if (IP != null && IP.Equals(AppConfiguration.LocalIp))
 			{
 				return true;
 			}
@@ -47,7 +47,7 @@ public class Device
 	{
 		get
 		{
-			if (IP.Equals(AppConfiguration.GatewayIp))
+			if (IP != null && IP.Equals(AppConfiguration.GatewayIp))
 			{
 				return true;
 			}
